@@ -154,9 +154,33 @@ func (c *Client) Query(
 }
 
 // Append streams rows from streamIterator to the server. It waits for streamIterator to return, so the iterator
-// shouldn't block.
+// shouldn't block. It is equivalent to AppendIdempotent with an empty idempotency key: the write is transactional
+// but the server does not deduplicate retries, so callers needing safe retries should use AppendIdempotent.
 func (c *Client) Append(
 	ctx context.Context,
+	connectionString string,
+	database string,
+	schema string,
+	table string,
+	streamIterator iter.Seq[RowMessageResult],
+	marshalFunc func(r RowMessage) ([]byte, error),
+	unmarshalFunc func(r []byte) (*AppendResponse, error),
+) (*AppendResponse, error) {
+	return c.AppendIdempotent(ctx, "", connectionString, database, schema, table, streamIterator, marshalFunc, unmarshalFunc)
+}
+
+// AppendIdempotent streams rows to the server carrying idempotencyKey in the X-Ducktape-Idempotency-Key header.
+// When idempotencyKey is non-empty, the server makes the append safely retryable:
+//   - a successful response is recorded durably and replayed on every later request with the same key, so the
+//     target table never receives duplicate rows even across server restarts;
+//   - a failed response carries AppendResponse.Retryable. When it is true (a transport/draining/transient error),
+//     no rows were committed and the identical request can be resent with the same key. Content errors
+//     (Retryable == false, e.g. a malformed row) are permanent and must not be retried unchanged.
+//
+// The same streamIterator must produce the identical row sequence on every attempt, since a retry re-sends the body.
+func (c *Client) AppendIdempotent(
+	ctx context.Context,
+	idempotencyKey string,
 	connectionString string,
 	database string,
 	schema string,
@@ -170,6 +194,9 @@ func (c *Client) Append(
 		DuckDBDatabaseHeader:         database,
 		DuckDBSchemaHeader:           schema,
 		DuckDBTableHeader:            table,
+	}
+	if idempotencyKey != "" {
+		headers[IdempotencyKeyHeader] = idempotencyKey
 	}
 	encoded := func(yield func([]byte, error) bool) {
 		for result := range streamIterator {
@@ -187,6 +214,63 @@ func (c *Client) Append(
 		}
 	}
 	return streamAppend(ctx, c, AppendRoute, headers, encoded, true, unmarshalFunc)
+}
+
+// defaultAppendRetryBackoff is the wait before resending a retryable append, doubled each attempt. It is a var so
+// tests can shrink it; production code should leave it at the default.
+var defaultAppendRetryBackoff = 200 * time.Millisecond
+
+// AppendWithRetry sends an idempotent append, resending only while the server reports a retryable failure or the
+// request could not reach a server at all (connection reset, drain, timeout). It stops after maxAttempts total
+// sends, on a permanent (non-retryable) content error, or when ctx is cancelled. Because every attempt carries the
+// same idempotency key, retries cannot duplicate rows: a key that completed is replayed. streamIteratorFunc must
+// return a fresh iterator over the identical rows on each call.
+func (c *Client) AppendWithRetry(
+	ctx context.Context,
+	maxAttempts int,
+	idempotencyKey string,
+	connectionString string,
+	database string,
+	schema string,
+	table string,
+	streamIteratorFunc func() iter.Seq[RowMessageResult],
+	marshalFunc func(r RowMessage) ([]byte, error),
+	unmarshalFunc func(r []byte) (*AppendResponse, error),
+) (*AppendResponse, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastResp *AppendResponse
+	var lastErr error
+	backoff := defaultAppendRetryBackoff
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		resp, err := c.AppendIdempotent(ctx, idempotencyKey, connectionString, database, schema, table,
+			streamIteratorFunc(), marshalFunc, unmarshalFunc)
+
+		if err == nil && (resp == nil || resp.Error == nil) {
+			return resp, nil // committed (or replayed); done.
+		}
+
+		// A parsed server response that is not retryable is a permanent content error: do not resend.
+		if resp != nil && resp.Error != nil && !resp.Retryable {
+			return resp, err
+		}
+
+		lastResp, lastErr = resp, err
+
+		if attempt == maxAttempts {
+			break
+		}
+		// Both a server-side retryable response and a transport-level error (no response) are safe to resend.
+		select {
+		case <-ctx.Done():
+			return lastResp, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+	return lastResp, fmt.Errorf("append not completed after %d attempts: %w", maxAttempts, lastErr)
 }
 
 // ZerobusTarget is the Databricks table a Zerobus append writes to, and the service principal it writes as.

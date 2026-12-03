@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	jsoniter "github.com/json-iterator/go"
@@ -16,6 +17,26 @@ import (
 
 var json = jsoniter.ConfigCompatibleWithStandardLibrary
 var draining atomic.Bool
+
+// inFlightAppends tracks append requests that have started and not yet finished. During a drain the server stops
+// admitting new appends (503) but lets the tracked ones run to completion; InFlightAppends lets the shutdown path
+// wait for, or report on, them rather than cutting them off mid-write.
+var inFlightAppends sync.WaitGroup
+
+// beginAppend registers an in-flight append. Returns false while draining so the caller can reject the request
+// before doing any work; accepted requests must call the returned done function exactly once.
+func beginAppend() (done func(), ok bool) {
+	if draining.Load() {
+		return nil, false
+	}
+	inFlightAppends.Add(1)
+	return inFlightAppends.Done, true
+}
+
+// InFlightAppends blocks until every accepted append has finished. It is safe to call after SetDraining(true).
+func InFlightAppends() {
+	inFlightAppends.Wait()
+}
 
 // maxRequestBodyBytes caps JSON request bodies for /api/query and /api/execute.
 // Tunable via DUCKTAPE_MAX_REQUEST_BODY_BYTES.

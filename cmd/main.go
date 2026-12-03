@@ -125,6 +125,22 @@ func main() {
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
+	// Wait for append requests already in flight to finish before closing the listener. Each append is
+	// transactional: if this timeout fires and the server is force-closed, the open transaction is rolled back
+	// when its connection drops, so no "failed but partially written and unretryable" state is left behind and
+	// the client can safely retry its idempotency key against a restarted instance.
+	inFlightDone := make(chan struct{})
+	go func() {
+		api.InFlightAppends()
+		close(inFlightDone)
+	}()
+	select {
+	case <-inFlightDone:
+		log.Printf("all in-flight append requests completed")
+	case <-shutdownContext.Done():
+		log.Printf("timed out waiting for in-flight append requests; forcing shutdown (open transactions will roll back)")
+	}
+
 	if err := server.Shutdown(shutdownContext); err != nil {
 		log.Printf("Graceful shutdown failed: %v", err)
 		if closeErr := server.Close(); closeErr != nil {

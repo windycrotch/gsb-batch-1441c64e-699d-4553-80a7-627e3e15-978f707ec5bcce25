@@ -165,6 +165,33 @@ curl -sS -X POST 'http://localhost:8080/api/query' \
 
 Streams NDJSON data over HTTP/2. Each line is a `RowMessage` with a `rv` (row values) array. Use the Go client for streaming large datasets.
 
+#### Reliability and idempotent retries
+
+Every append is **all-or-nothing**: all rows are written inside a single DuckDB transaction. If the stream fails for any reason (a malformed row, a failed type conversion, an over-long line, a client disconnect, or a shutdown), the transaction is rolled back and no partial set of rows is ever left in the table. There is no ambiguous "some rows committed" state.
+
+To make a request safely retryable, send a caller-generated idempotency key in the `X-Ducktape-Idempotency-Key` header. The key is scoped to the target schema/table:
+
+- The first successful request writes the rows and records the key (with the resulting row count) in a durable `main.ducktape_idempotency` ledger, in the same transaction as the data.
+- Repeating the request with the same key never writes duplicate rows. The stored response is replayed, including after a server restart (the ledger lives in the database file).
+- Concurrent requests sharing a key converge to a single outcome; different keys are fully independent.
+- A request without the key is still transactional, but is not deduplicated.
+
+Responses use this shape:
+
+```json
+{ "rowsAppended": 12, "replayed": false, "idempotencyKey": "req-42", "retryable": false, "error": null }
+```
+
+On failure, `error` is set and `retryable` tells you what to do:
+
+| Failure | HTTP status | `retryable` | Meaning |
+| --- | --- | --- | --- |
+| Bad JSON, cast/type error, over-long line, column mismatch, missing header | 400 | `false` | Permanent content error; nothing was written. Fix the payload before retrying. |
+| Server draining (`/ready` also returns 503) | 503 | `true` | No side effects; resend the same key when the server (or a replacement) is ready. |
+| Disconnect, flush/IO/commit error | 500 | `true` | The transaction rolled back, so no rows are durable; resend the identical request with the same key. |
+
+On an error, `rowsAppended` reports how many rows the server had processed before failing (all of which were rolled back). The Go client provides `AppendIdempotent` (sends the header) and `AppendWithRetry` (resends only while `retryable` is true, backing off between attempts).
+
 ## Configuration
 
 - `PORT`: Server port (default: `8080`)
