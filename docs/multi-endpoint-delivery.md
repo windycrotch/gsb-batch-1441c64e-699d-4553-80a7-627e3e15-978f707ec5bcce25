@@ -92,6 +92,26 @@ Every newly recorded attempt must include both `event_id` and `endpoint_id`.
 
 All delivery state changes must be fenced by the active lease token so that a stale worker cannot overwrite a newer claim's state.
 
+### Terminal convergence
+
+The worker and the reconciler must converge every delivery to a terminal state
+exactly once:
+
+- A worker that loses its lease (expired and reclaimed by another worker) has
+  its later success, retryable-failure, and terminal-failure writes rejected.
+  Its result must not change the delivery document, bump the attempt counter,
+  or move the parent event out of the state the new owner wrote.
+- An expired lease that has already consumed all its attempts is settled as a
+  terminal failure by the worker's recovery pass, which then refreshes the
+  parent event summary. It is never reclaimed, retried, or reset to pending.
+- A delivery whose endpoint is disabled is settled as a terminal failure the
+  next time it is claimed, without sending a webhook, and the parent summary
+  is refreshed. Replay/requeued deliveries follow the same rule.
+- The parent event summary is derived exclusively from the terminal delivery
+  set. Concurrent and out-of-order aggregations cannot move the parent from a
+  terminal outcome back to `pending`/`processing`, so once every delivery is
+  terminal the event no longer rests in an intermediate state.
+
 ## Retry Semantics
 
 - The delivery's `max_attempts` value is captured when fan-out creates the delivery.

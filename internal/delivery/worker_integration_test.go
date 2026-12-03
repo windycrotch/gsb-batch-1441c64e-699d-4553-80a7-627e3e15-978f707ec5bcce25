@@ -30,6 +30,7 @@ import (
 const workerIntegrationTenant = tenant.TenantID("worker-test-tenant")
 
 type workerIntegrationDB struct {
+	db         *mongo.Database
 	events     *mongo.Collection
 	endpoints  *mongo.Collection
 	deliveries *mongo.Collection
@@ -82,6 +83,7 @@ func newWorkerIntegrationDB(t *testing.T) workerIntegrationDB {
 	})
 
 	return workerIntegrationDB{
+		db:         db,
 		events:     db.Collection("events"),
 		endpoints:  db.Collection("endpoints"),
 		deliveries: db.Collection("deliveries"),

@@ -24,6 +24,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+// maxAttemptsCeiling is used in $ifNull guards so that legacy delivery
+// records missing max_attempts are treated as retryable rather than
+// immediately exhausted.
+const maxAttemptsCeiling = 2147483647
+
 // Config controls the multi-endpoint delivery worker.
 type Config struct {
 	PollInterval   time.Duration
@@ -235,8 +240,17 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 				},
 			},
 			{
+				// Expired leases are reclaimable only while the delivery
+				// still has attempts left. Exhausted expired leases are
+				// converged to a terminal failure by failExhaustedLeases, so
+				// a reclaim can never resurrect an already-settled delivery
+				// or blank out terminal state.
 				"status":      StatusProcessing,
 				"lease_until": bson.M{"$lte": now},
+				"$expr": bson.M{"$lt": bson.A{
+					bson.M{"$ifNull": bson.A{"$attempts", 0}},
+					bson.M{"$ifNull": bson.A{"$max_attempts", maxAttemptsCeiling}},
+				}},
 			},
 		},
 	}
@@ -276,7 +290,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		bson.M{"_id": delivery.EventID, "tenant_id": delivery.TenantID},
 	).Decode(&event)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		if terr := w.recordTerminalFailure(ctx, delivery, "event not found"); terr != nil {
+		if _, terr := w.recordTerminalFailure(ctx, delivery, "event not found"); terr != nil {
 			w.logger.Error("failed to mark delivery as failed for missing event", "delivery_id", delivery.ID.Hex(), "error_type", fmt.Sprintf("%T", terr))
 		}
 		return claimResult{}, mongo.ErrNoDocuments
@@ -291,7 +305,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		bson.M{"_id": delivery.EndpointID, "tenant_id": delivery.TenantID},
 	).Decode(&ep)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		if terr := w.recordTerminalFailure(ctx, delivery, "endpoint not found"); terr != nil {
+		if _, terr := w.recordTerminalFailure(ctx, delivery, "endpoint not found"); terr != nil {
 			w.logger.Error("failed to mark delivery as failed for missing endpoint", "delivery_id", delivery.ID.Hex(), "error_type", fmt.Sprintf("%T", terr))
 		}
 		return claimResult{}, mongo.ErrNoDocuments
@@ -308,7 +322,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 	}
 
 	if !ep.Enabled {
-		if terr := w.recordTerminalFailure(ctx, delivery, "endpoint disabled"); terr != nil {
+		if _, terr := w.recordTerminalFailure(ctx, delivery, "endpoint disabled"); terr != nil {
 			w.logger.Error("failed to mark delivery as failed for disabled endpoint", "delivery_id", delivery.ID.Hex(), "error_type", fmt.Sprintf("%T", terr))
 		}
 		return claimResult{}, mongo.ErrNoDocuments
@@ -320,27 +334,34 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	now := time.Now().UTC()
 
+	exhaustedFilter := bson.M{
+		"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
+		"status":      StatusProcessing,
+		"lease_until": bson.M{"$lte": now},
+		"$expr": bson.M{"$gte": bson.A{
+			bson.M{"$ifNull": bson.A{"$attempts", 0}},
+			bson.M{"$ifNull": bson.A{"$max_attempts", maxAttemptsCeiling}},
+		}},
+	}
+
 	cursor, err := w.deliveries.Find(
 		ctx,
-		bson.M{
-			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
-			"status":      StatusProcessing,
-			"lease_until": bson.M{"$lte": now},
-			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
-		},
+		exhaustedFilter,
 		options.Find().SetProjection(bson.M{"_id": 1, "event_id": 1, "tenant_id": 1}),
 	)
 	if err != nil {
 		return fmt.Errorf("list exhausted deliveries: %w", err)
 	}
 
-	type affectedEvent struct {
-		TenantID string
+	type exhaustedDelivery struct {
+		ID       bson.ObjectID
 		EventID  bson.ObjectID
+		TenantID string
 	}
-	affectedEvents := make(map[affectedEvent]struct{})
+	var candidates []exhaustedDelivery
 	for cursor.Next(ctx) {
 		var row struct {
+			ID       bson.ObjectID `bson:"_id"`
 			EventID  bson.ObjectID `bson:"event_id"`
 			TenantID string        `bson:"tenant_id"`
 		}
@@ -352,7 +373,11 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 			_ = cursor.Close(ctx)
 			return errors.New("worker: exhausted delivery has no tenant ID")
 		}
-		affectedEvents[affectedEvent{TenantID: row.TenantID, EventID: row.EventID}] = struct{}{}
+		candidates = append(candidates, exhaustedDelivery{
+			ID:       row.ID,
+			EventID:  row.EventID,
+			TenantID: row.TenantID,
+		})
 	}
 	if err := cursor.Err(); err != nil {
 		_ = cursor.Close(ctx)
@@ -360,41 +385,53 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	}
 	_ = cursor.Close(ctx)
 
-	if len(affectedEvents) == 0 {
-		return nil
-	}
+	recovered := 0
 
-	result, err := w.deliveries.UpdateMany(
-		ctx,
-		bson.M{
-			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
-			"status":      StatusProcessing,
-			"lease_until": bson.M{"$lte": now},
-			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
-		},
-		bson.M{
-			"$set": bson.M{
-				"status":     StatusFailed,
-				"failed_at":  now,
-				"updated_at": now,
-				"last_error": "Delivery lease expired after maximum attempts",
+	for _, candidate := range candidates {
+		// Re-apply the full condition on the individual write. The update
+		// is therefore atomic with respect to a concurrent claim that
+		// refreshed the lease in the meantime: such a delivery no longer
+		// matches and is left to its new (live) owner.
+		result, err := w.deliveries.UpdateOne(
+			ctx,
+			bson.M{
+				"_id":         candidate.ID,
+				"tenant_id":   candidate.TenantID,
+				"status":      StatusProcessing,
+				"lease_until": bson.M{"$lte": now},
+				"$expr": bson.M{"$gte": bson.A{
+					bson.M{"$ifNull": bson.A{"$attempts", 0}},
+					bson.M{"$ifNull": bson.A{"$max_attempts", maxAttemptsCeiling}},
+				}},
 			},
-			"$unset": bson.M{
-				"lease_until":     "",
-				"lease_token":     "",
-				"next_attempt_at": "",
+			bson.M{
+				"$set": bson.M{
+					"status":     StatusFailed,
+					"failed_at":  now,
+					"updated_at": now,
+					"last_error": "Delivery lease expired after maximum attempts",
+				},
+				"$unset": bson.M{
+					"lease_until":     "",
+					"lease_token":     "",
+					"next_attempt_at": "",
+				},
 			},
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("recover exhausted delivery leases: %w", err)
-	}
-
-	if result.ModifiedCount > 0 {
-		w.logger.Warn("expired delivery leases exhausted", "count", result.ModifiedCount)
-		for evt := range affectedEvents {
-			w.aggregate(ctx, tenant.TenantID(evt.TenantID), evt.EventID)
+		)
+		if err != nil {
+			return fmt.Errorf("recover exhausted delivery lease: %w", err)
 		}
+		if result.MatchedCount == 0 {
+			// Lost the race to a concurrent owner; nothing was changed.
+			continue
+		}
+
+		recovered++
+		w.aggregate(ctx, tenant.TenantID(candidate.TenantID), candidate.EventID)
+	}
+
+	if recovered > 0 {
+		w.logger.Warn("expired delivery leases exhausted", "count", recovered)
 	}
 
 	return nil
@@ -503,7 +540,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		attemptErr = err
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailureResult(ctx, delivery, err.Error())
 	}
 
 	requestCtx, cancel := context.WithTimeout(ctx, w.config.RequestTimeout)
@@ -512,7 +549,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint.URL, bytes.NewReader(body))
 	if err != nil {
 		attemptErr = err
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailureResult(ctx, delivery, err.Error())
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -524,7 +561,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 		signer, err := security.NewSigner(endpoint.SigningSecret)
 		if err != nil {
 			attemptErr = err
-			return w.recordFailure(ctx, delivery, err.Error())
+			return w.recordFailureResult(ctx, delivery, err.Error())
 		}
 		ts := security.TimestampNow()
 		signature := signer.SignBody(ts, body)
@@ -540,7 +577,7 @@ func (w *Worker) processOne(ctx context.Context) error {
 	if err != nil {
 		attemptErr = err
 		deliveryAttempts.WithLabelValues(delivery.EndpointID.Hex(), "error").Inc()
-		return w.recordFailure(ctx, delivery, err.Error())
+		return w.recordFailureResult(ctx, delivery, err.Error())
 	}
 	defer func() {
 		// The response body is discarded; cleanup must not retry an already delivered webhook.
@@ -558,17 +595,18 @@ func (w *Worker) processOne(ctx context.Context) error {
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		attemptErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
-		return w.recordFailure(ctx, delivery, attemptErr.Error())
+		return w.recordFailureResult(ctx, delivery, attemptErr.Error())
 	}
 
 	outcome = "delivered"
-	return w.recordSuccess(ctx, delivery)
+	_, recErr := w.recordSuccess(ctx, delivery)
+	return recErr
 }
 
 func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery) error {
 	now := time.Now().UTC()
 
-	result, err := w.deliveries.UpdateOne(
+	_, err := w.deliveries.UpdateOne(
 		ctx,
 		bson.M{"_id": delivery.ID, "tenant_id": delivery.TenantID, "status": StatusProcessing, "lease_token": delivery.LeaseToken},
 		bson.M{
@@ -579,11 +617,14 @@ func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery) error {
 	if err != nil {
 		return fmt.Errorf("release claimed delivery: %w", err)
 	}
-	_ = result
 	return nil
 }
 
-func (w *Worker) recordSuccess(ctx context.Context, delivery Delivery) error {
+// recordSuccess fences the terminal transition behind this worker's lease
+// token. It reports whether the transition actually landed: when a newer
+// claim owns the delivery, nothing is written and the caller must not
+// aggregate (the new owner will settle the parent).
+func (w *Worker) recordSuccess(ctx context.Context, delivery Delivery) (bool, error) {
 	now := time.Now().UTC()
 
 	result, err := w.deliveries.UpdateOne(
@@ -604,17 +645,21 @@ func (w *Worker) recordSuccess(ctx context.Context, delivery Delivery) error {
 		},
 	)
 	if err != nil {
-		return fmt.Errorf("mark delivery delivered: %w", err)
+		return false, fmt.Errorf("mark delivery delivered: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return errors.New("mark delivery delivered: no longer owned by this lease")
+		return false, errors.New("mark delivery delivered: no longer owned by this lease")
 	}
 
 	w.aggregate(ctx, tenant.TenantID(delivery.TenantID), delivery.EventID)
-	return nil
+	return true, nil
 }
 
-func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message string) error {
+// recordFailure schedules a retry or, when attempts are exhausted, the
+// terminal failure — always fenced by this worker's lease token. It reports
+// whether the write landed so that only the owner that actually settled the
+// delivery triggers aggregation.
+func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message string) (bool, error) {
 	now := time.Now().UTC()
 
 	nextAttempt := delivery.Attempts + 1
@@ -646,19 +691,31 @@ func (w *Worker) recordFailure(ctx context.Context, delivery Delivery, message s
 		bson.M{"$set": set, "$unset": unset},
 	)
 	if err != nil {
-		return fmt.Errorf("record delivery failure: %w", err)
+		return false, fmt.Errorf("record delivery failure: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return errors.New("record delivery failure: no longer owned by this lease")
+		return false, errors.New("record delivery failure: no longer owned by this lease")
 	}
 
 	if terminal {
 		w.aggregate(ctx, tenant.TenantID(delivery.TenantID), delivery.EventID)
 	}
-	return nil
+	return true, nil
 }
 
-func (w *Worker) recordTerminalFailure(ctx context.Context, delivery Delivery, message string) error {
+// recordFailureResult is the error-returning form used inside the attempt
+// pipeline: the fenced write is attempted, and a lost race is surfaced to the
+// caller as "no longer owned by this lease".
+func (w *Worker) recordFailureResult(ctx context.Context, delivery Delivery, message string) error {
+	_, err := w.recordFailure(ctx, delivery, message)
+	return err
+}
+
+// recordTerminalFailure settles a delivery that can never be attempted
+// again (missing event/endpoint, disabled endpoint). It is fenced by the
+// lease token; a delivery that has already been settled by a newer claim is
+// left untouched and reports false.
+func (w *Worker) recordTerminalFailure(ctx context.Context, delivery Delivery, message string) (bool, error) {
 	now := time.Now().UTC()
 
 	result, err := w.deliveries.UpdateOne(
@@ -679,14 +736,14 @@ func (w *Worker) recordTerminalFailure(ctx context.Context, delivery Delivery, m
 		},
 	)
 	if err != nil {
-		return fmt.Errorf("record terminal delivery failure: %w", err)
+		return false, fmt.Errorf("record terminal delivery failure: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return errors.New("record terminal delivery failure: no longer owned by this lease")
+		return false, nil
 	}
 
 	w.aggregate(ctx, tenant.TenantID(delivery.TenantID), delivery.EventID)
-	return nil
+	return true, nil
 }
 
 func (w *Worker) retryDelay(attempt int) time.Duration {

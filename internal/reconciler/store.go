@@ -143,6 +143,11 @@ func (s *Store) FindIncompleteFanout(
 
 // ResetExpiredLeases resets expired processing deliveries to pending.
 //
+// Deliveries whose expired lease already exhausted their attempt budget are
+// not reset: they belong to the terminal-failure recovery path, and resetting
+// them would resurrect a delivery that can never succeed and leave the parent
+// event pending forever.
+//
 // The reconciler is a system-level worker and intentionally processes
 // eligible deliveries across tenants. Records without a valid tenant ID
 // are excluded.
@@ -154,6 +159,10 @@ func (s *Store) ResetExpiredLeases(
 		"tenant_id":   validTenantFilter(),
 		"status":      "processing",
 		"lease_until": bson.M{"$lte": now},
+		"$expr": bson.M{"$lt": bson.A{
+			bson.M{"$ifNull": bson.A{"$attempts", 0}},
+			bson.M{"$ifNull": bson.A{"$max_attempts", 2147483647}},
+		}},
 	}
 
 	update := bson.M{
