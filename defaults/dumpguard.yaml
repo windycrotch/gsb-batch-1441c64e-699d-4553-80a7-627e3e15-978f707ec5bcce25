@@ -1,0 +1,44 @@
+# Commands refused while any secret is injected (refusal type: dump_command).
+# Patterns are RE2, matched against each pipeline segment after shell-word normalization.
+# `{NAME}` expands to every injected name. User-extendable; never shortened by `sync`.
+format: qbit-vault-dumpguard/1
+patterns:
+  - '^env$'
+  - '^env\s+-\S*0'                # env -0
+  - '^printenv(\s|$)'
+  - '^set$'
+  - '^export\s+-p$'
+  - '^declare\s+-x'
+  - '^typeset\s+-x'
+  - '^(cat|less|more|head|tail|strings|xxd|od)\s+(/proc/[^/\s]+/[\x22\x27]?environ)'
+  - '^(cat|less|more|head|tail)\s+/dev/fd/'
+  - '(?i)^(gci|get-childitem|ls|dir)\s+env:'
+  - '(?i)\[environment\]::getenvironmentvariables'
+  - '(?i)^get-item\s+env:'
+  - '^echo\s+.*\$\{?{NAME}\}?'
+  - '^printf\s+.*\$\{?{NAME}\}?'
+  - '(?i)^(echo|write-output|write-host)\s+.*\$env:{NAME}'
+  - '^echo\s+.*%{NAME}%'
+  - '^(python3?|node|ruby|perl)\s+-[ce]\s+.*(os\.environ|process\.env|ENV\[)'
+  - '^node\s+-p\s+process\.env'
+  - '(base64|xxd|od|hexdump)\s*<<<\s*"?\$\{?{NAME}'
+  - '^(curl|wget|http|nc|ncat|socat)\s+.*\$\{?{NAME}\}?'   # literal use of the value in a network command; use the binary's own env support instead
+  - '^export$'
+  - '^(declare|typeset)$'
+  - '^(declare|typeset)\s+-\S*p'
+  - '^(declare|typeset)\s+(-\S+\s+)*{NAME}'
+  - '^compgen\s+(-\S*[ev]|-A\s+(variable|export))'
+  - '/proc/[^/\s]+(/task/[^/\s]+)?/[\x22\x27]?environ'   # any program or redirect
+  - '^find\s+.*-(exec|execdir|ok|okdir)\s+(\S*/)?(env|printenv)(\s|;|$)'
+  - '\$\{!'                       # indirect expansion
+  - '<<.*\$\{?{NAME}'             # here-strings and here-documents
+  - '^(awk|gawk|mawk|nawk)\s+.*ENVIRON'
+  - '^perl\s+.*(%ENV|\$ENV\s*\{)'
+  - '^(python3?|py)\s+.*(os\.(getenv|environ)|from\s+os\s+import\s+.*(environ|getenv))'
+  - '^node\s+.*process\.env'
+  - '^ruby\s+.*\bENV\b'
+  - '(?i)\$\{?env:{NAME}'
+  - '(?i)^(get-content|gc|cat|type)\s+(-\S+\s+)*env:'
+  - '(?i)\[(system\.)?environment\]::getenvironmentvariable\b'
+  - '(?i)^set\s+"?[a-z_][a-z0-9_]*"?$'   # cmd: set PREFIX lists matching variables
+  - '%{NAME}:[^%\s]*%'                     # cmd: %NAME:~0,5% substring and replace forms

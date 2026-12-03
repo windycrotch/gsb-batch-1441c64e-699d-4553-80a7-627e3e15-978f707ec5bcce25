@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dialog emphasis · Destination strip</title><style>
+:root{--void:#000204;--deep:#07121B;--line:#16303D;--blue:#2E9BE0;--btn:#1C6E9E;--green:#2FBF78;--bglow:#7FD0EC;--gglow:#91ECC5;--frost:#C7D9DE;--mist:#8FA7B2;--flare:#F07A6A;--warn:#E8B04A;--white:#fff;
+--mono:ui-monospace,"Cascadia Code","SF Mono",Consolas,monospace;--sans:"Segoe UI Variable Display","SF Pro Display","Helvetica Neue",system-ui,sans-serif;--ui:"Segoe UI","Segoe UI Variable Text",system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--void);color:var(--frost);font:16px/1.6 var(--ui)}
+main{max-width:1360px;margin:0 auto;padding:44px 28px 80px}
+h1{font:300 clamp(30px,5vw,52px)/1.1 var(--sans);margin:0 0 4px;letter-spacing:-.01em;text-transform:lowercase}
+h1 b{font-weight:300;color:var(--gglow)}
+.by{color:var(--mist);margin:0 0 22px}
+.lede{max-width:78ch;margin:0 0 12px}
+.rule{height:2px;width:120px;background:linear-gradient(90deg,#2E9BE0,#2FBF78);margin:22px 0}
+h2.sec{font:300 26px/1.2 var(--sans);margin:48px 0 14px}
+.panel{background:var(--deep);border:1px solid var(--line);border-radius:14px;padding:16px 22px;margin:14px 0;max-width:110ch}
+.panel h3{font:600 13px var(--mono);letter-spacing:.06em;color:var(--mist);margin:0 0 8px}
+.panel p,.panel li{margin:3px 0;font-size:15px}
+.panel ul{margin:0;padding-left:20px}
+nav.jump ul{list-style:none;margin:0 0 6px;padding:0;display:flex;flex-wrap:wrap;gap:8px}
+nav.jump a{display:inline-block;padding:4px 12px;border:1px solid var(--line);border-radius:99px;text-decoration:none;font:13px var(--mono);color:var(--frost)}
+a:focus-visible,button:focus-visible,input:focus-visible,.pre:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+.board{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,600px),1fr));gap:40px 28px;align-items:start}
+figure{margin:0}
+figcaption h3{font:600 13px var(--mono);letter-spacing:.04em;color:var(--bglow);margin:0}
+figcaption p{margin:0 0 10px;color:var(--mist);font-size:14px}
+/* the Windows dialog, 10pt Segoe UI = 13.3px; widths follow psFormTop (520 px content) */
+.win{width:100%;max-width:600px;background:var(--deep);border:1px solid var(--line);border-radius:8px;overflow:hidden;font:14px/1.4 var(--ui);color:var(--frost)}
+.tb{display:flex;justify-content:space-between;align-items:center;padding:6px 12px;background:var(--void);color:var(--mist);font-size:12px}
+.tb .ctl{display:flex;gap:18px}
+.body{padding:16px 20px}
+.mono{font-family:Consolas,var(--mono)}
+.layer{font-weight:600;white-space:nowrap}
+.layer.proj{color:var(--bglow)}
+.layer.wide{color:var(--warn)}
+.hint{margin:0 0 8px}
+.flab{display:block;margin:0 0 6px}
+.inrow{display:flex;gap:6px;margin:0 0 12px}
+.in{flex:1;min-width:0;background:var(--void);color:var(--frost);border:1px solid var(--line);font:15px Consolas,var(--mono);padding:5px 8px;height:30px;border-radius:0}
+.eye{width:60px;height:30px;background:var(--deep);color:var(--frost);border:1px solid var(--line);font:13px var(--ui)}
+.btns{display:flex;gap:8px;justify-content:flex-end;margin-top:6px}
+.btns button{min-width:104px;min-height:34px;padding:4px 14px;font:14px var(--ui);background:var(--deep);color:var(--frost);border:1px solid var(--line)}
+.btns .pri{background:var(--btn);color:var(--white);border:0;font-weight:600}
+.opts{display:grid;gap:6px;margin:0 0 14px}
+.opts label{display:flex;gap:8px;align-items:flex-start}
+.opts input{accent-color:var(--blue);margin-top:4px}
+.err{display:flex;gap:8px;align-items:flex-start;margin:0 0 12px;padding:8px 12px;border-left:4px solid var(--flare);background:var(--void);color:var(--flare);font-weight:600}
+.err svg{flex:none;margin-top:2px}
+.det{display:grid;grid-template-columns:auto 1fr;gap:3px 18px;margin:0 0 12px;font-size:13px}
+.det dt{color:var(--mist)}.det dd{margin:0;color:var(--frost)}
+.sz{font-size:13px}
+.pre{background:#02080D;border:1px solid var(--line);border-radius:10px;padding:14px 16px;font:13px/1.5 var(--mono);color:var(--frost);overflow-x:auto;white-space:pre;margin:0}
+.pre b{color:#fff;font-weight:700}.pre .dm{color:var(--mist)}
+.deg{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px}
+.deg h3{font:600 13px var(--mono);color:var(--mist);margin:0 0 6px}
+.trade{border-left:4px solid var(--blue)}
+@media (max-width:900px){main{padding:28px 14px 56px}.body{padding:14px}}
+.in3 .top3{margin:0 0 14px}
+.phrase{margin:0;font:600 15px var(--ui);color:var(--white)}
+.hero{font:600 26px/1.2 var(--ui);color:var(--white);margin:4px 0;display:flex;flex-direction:column;gap:2px}
+.hero .mono{font-weight:700;font-size:28px;color:var(--white);word-break:break-all}
+.hero .mono.two{font-size:21px}
+.sub{margin:0;color:var(--mist);font-size:14px}
+.sub .b{color:var(--white);font-weight:700;font-size:18px}
+.strip{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin:6px -20px 14px;padding:12px 20px;background:var(--void);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.strip .k{color:var(--mist);font-size:13px}
+.strip .v .layer{font-size:19px}
+.strip .side{margin-left:auto;color:var(--mist);font-size:13px}
+@media (max-width:900px){.strip{margin:6px -14px 14px;padding:12px 14px}}</style></head><body><main>
+<h1>qbit <b>vault</b> dialog</h1><p class="by">by qbitdev · direction 03 · destination strip</p>
+<p class="lede"><b>Destination strip.</b> The credential name is the hero of the dialog, large, under a one-line phrase that says what is asked. The layer is not in the header: it is a full-width strip right above the buttons, where the user is about to press Save, so the destination is the last thing read before the decision.</p><div class="rule"></div>
+<nav class="jump" aria-label="States"><ul><li><a href="#unlock">unlock</a></li><li><a href="#capture-project">capture · project</a></li><li><a href="#capture-global">capture · all projects</a></li><li><a href="#form">form</a></li><li><a href="#grant">grant</a></li><li><a href="#error">error</a></li><li><a href="#degrade">other backends</a></li></ul></nav>
+<div class="panel trade"><h3>Tradeoff</h3><p>Best for the question "which credential?": the name is the largest thing on screen, and the destination sits next to the button, so it is checked at the moment of commit. Costs a different structure (hero, strip) and the most WinForms work: a full-width Panel, a 28 px Consolas label, a reordered flow. Reading order is phrase, name, input, destination, Save, so the layer is below the fold of attention on a quick glance. Grant and unlock reuse it with a different hero (unlock puts the verb in the hero; no strip, there is no layer).</p></div>
+<div class="panel"><h3>Emphasis rules in this direction</h3><ul><li>Emphasis uses system fonts only: weight (Segoe UI Semibold), size and spacing; color from the design tokens (white for the asked item, blue-glow for a project layer, amber for all projects, which reaches further).</li><li>Never color alone: the layer always carries its words (project name or "all projects").</li><li>Names and labels are fixed or escaped text; no secret value is shown. The dots are mask characters.</li><li>Primary button uses #1C6E9E (system token, on-light gradient start) so white text passes 4.5:1; the shipped #2E9BE0 gives about 3:1.</li></ul></div>
+<h2 class="sec">Windows dialog, six states</h2>
+<div class="board">
+<figure id="unlock"><figcaption><h3>Vault unlock</h3><p>Passphrase to open the vault so an agent can use a credential.</p></figcaption><div class="win" role="group" aria-label="Vault unlock"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">Claude Code needs the vault open</p><div class="hero">Unlock the vault</div><p class="sub">to use <span class="mono b">GITHUB_TOKEN</span></p></div><label class="flab">Vault passphrase</label><div class="inrow"><input class="in" type="password" readonly value="xxxxxxxxxxxx" aria-label="Vault passphrase"><button type="button" class="eye">Show</button></div></div><div class="btns"><button type="button" class="pri">Continue</button><button type="button">Cancel</button></div></div></div></figure>
+<figure id="capture-project"><figcaption><h3>Capture, one project</h3><p>Single credential saved to a project layer.</p></figcaption><div class="win" role="group" aria-label="Capture, one project"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">Claude Code asks you to save</p><div class="hero"><span class="mono">GITHUB_TOKEN</span></div><p class="sub">Why: Push the release branch to origin</p></div><p class="hint">Paste or type the value. The agent never sees it:</p><div class="inrow"><input class="in" type="password" readonly value="xxxxxxxxxxxxxx" aria-label="Value of GITHUB_TOKEN"><button type="button" class="eye">Show</button></div></div><div class="strip"><span class="k">Saved in</span><span class="v"><span class="layer proj">project shop-api</span></span><span class="side">new value</span></div><div class="btns"><button type="button" class="pri">Save</button><button type="button">Cancel</button></div></div></div></figure>
+<figure id="capture-global"><figcaption><h3>Capture, all projects</h3><p>Same request, global layer; the value replaces a saved one.</p></figcaption><div class="win" role="group" aria-label="Capture, all projects"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">Claude Code asks you to save</p><div class="hero"><span class="mono">GITHUB_TOKEN</span></div><p class="sub">Why: Push the release branch to origin</p></div><p class="hint">Paste or type the value. The agent never sees it:</p><div class="inrow"><input class="in" type="password" readonly value="xxxxxxxxxxxxxx" aria-label="Value of GITHUB_TOKEN"><button type="button" class="eye">Show</button></div></div><div class="strip"><span class="k">Saved in</span><span class="v"><span class="layer wide">all projects</span></span><span class="side">replaces the saved value</span></div><div class="btns"><button type="button" class="pri">Save</button><button type="button">Cancel</button></div></div></div></figure>
+<figure id="form"><figcaption><h3>Form, two fields</h3><p>One dialog, header once, one labelled box per field.</p></figcaption><div class="win" role="group" aria-label="Form, two fields"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">Claude Code asks you to save 2 secrets</p><div class="hero"><span class="mono two">SHOP_DB_USER</span><span class="mono two">SHOP_DB_PASSWORD</span></div><p class="sub">Why: Connect the shop-api tests to the staging database</p></div><p class="hint">Fill in each field. The agent never sees what you enter:</p><label class="flab">Database user (hidden)</label><div class="inrow"><input class="in" type="password" readonly value="xxxxxxxx" aria-label="Database user"><button type="button" class="eye">Show</button></div><label class="flab">Database password (hidden)</label><div class="inrow"><input class="in" type="password" readonly value="xxxxxxxxxxxxxx" aria-label="Database password"><button type="button" class="eye">Show</button></div></div><div class="strip"><span class="k">Saved in</span><span class="v"><span class="layer proj">project shop-api</span></span><span class="side">new values</span></div><div class="btns"><button type="button" class="pri">Save</button><button type="button">Cancel</button></div></div></div></figure>
+<figure id="grant"><figcaption><h3>Grant (permission)</h3><p>Scope question after the credential exists.</p></figcaption><div class="win" role="group" aria-label="Grant (permission)"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">Claude Code wants to use</p><div class="hero"><span class="mono">GITHUB_TOKEN</span></div><p class="sub">Why: Push the release branch to origin</p></div><div class="opts" role="radiogroup" aria-label="How long may the agent use it"><label><input type="radio" name="g" checked> Once: only the next command</label><label><input type="radio" name="g"> Session: until the agent restarts (max 8h)</label><label><input type="radio" name="g"> Always: in this project, until you revoke it</label><label><input type="radio" name="g"> Don't allow</label></div></div><div class="strip"><span class="k">From</span><span class="v"><span class="layer proj">project shop-api</span></span><span class="side">already saved</span></div><div class="btns"><button type="button" class="pri">Continue</button><button type="button">Cancel</button></div></div></div></figure>
+<figure id="error"><figcaption><h3>Error: passphrase retry</h3><p>Creating a passphrase, the confirmation did not match. Input is cleared; what is asked stays emphasized.</p></figcaption><div class="win" role="group" aria-label="Error: passphrase retry"><div class="tb"><span>QBit Vault</span><span class="ctl" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 6h10" stroke="currentColor" stroke-width="1.2"/></svg><svg width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="1.2"/></svg></span></div><div class="body"><div class="in3"><div class="top3"><p class="phrase">QBit Vault asks you to</p><div class="hero">Create the passphrase</div><p class="sub">It protects every secret on this device</p></div><p class="err" role="alert"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.2v4.6M8 11v1.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>Passphrases do not match. Try again.</p><label class="flab">Vault passphrase</label><div class="inrow"><input class="in" type="password" readonly value="" aria-label="Vault passphrase"><button type="button" class="eye">Show</button></div></div><div class="btns"><button type="button" class="pri">Continue</button><button type="button">Cancel</button></div></div></div></figure>
+</div>
+<h2 class="sec" id="degrade">Other backends (same request, capture state)</h2>
+<p class="lede">Only the emphasis changes; the wording and order are the same. Rows and names stay escaped before any markup is added.</p>
+<div class="deg"><div><h3>tty (ANSI bold; the strip becomes the last line before the prompt)</h3><pre class="pre" tabindex="0">Claude Code asks you to save
+<b>GITHUB_TOKEN</b>
+Why: Push the release branch to origin
+
+Paste or type the value. The agent never sees it:
+<b>Saved in: project shop-api</b>  (new value)</pre></div><div><h3>kdialog (rich text, names escaped first)</h3><pre class="pre" tabindex="0">Claude Code asks you to save&lt;br&gt;
+&lt;big&gt;&lt;big&gt;&lt;b&gt;GITHUB_TOKEN&lt;/b&gt;&lt;/big&gt;&lt;/big&gt;&lt;br&gt;
+Why: Push the release branch to origin&lt;br&gt;&lt;br&gt;
+Saved in: &lt;b&gt;project shop-api&lt;/b&gt;</pre></div><div><h3>zenity (--no-markup) and osascript: no styling</h3><pre class="pre" tabindex="0">Claude Code asks you to save:
+
+    "GITHUB_TOKEN"
+
+Why: Push the release branch to origin
+Saved in: "project shop-api"</pre></div></div>
+</main></body></html>

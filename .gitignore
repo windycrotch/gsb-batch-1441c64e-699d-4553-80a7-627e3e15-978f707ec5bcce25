@@ -1,0 +1,8 @@
+.atl/
+/bin/
+/dist/
+*.test
+coverage.out
+.codegraph/
+.playwright-mcp/
+ci-logs/

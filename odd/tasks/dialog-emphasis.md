@@ -1,0 +1,31 @@
+# Feature: what a dialog asks for, at a glance
+
+Every out-of-band dialog (vault unlock, credential capture, form, grant, confirm) shows, emphasized and before anything else, what is asked, the credential's name and the layer it goes to.
+Exemption/traceability: no BCDD contract in this repository; the spec is `docs/AGENT_INTEGRATIONS.md` § dialogs and `internal/prompt`. UI work: `design/system.md` tokens apply and the direction is chosen from artboards (Working Agreement, Design before build).
+
+## Specs
+
+- S1. "en la ventana cuando pide el ingreso de la clave para desbloquear el vault o cuando pide el ingreso de alguna credencial debe ser identificada a simple vista. yo propongo poner el texto en negrita o remarcarla de alguna manera para identificar mas rapido"
+- S2. Emphasized: "El nombre de la credencial que se pide".
+- S3. Emphasized: "Qué se pide: desbloquear o guardar".
+- S4. Emphasized: "El proyecto o capa de destino".
+
+## Tasks
+
+| ID | Specs | Route | Change | Commit |
+| --- | --- | --- | --- | --- |
+| T1 | S1-S4 | worker | Task analysis and 2-3 artboards of the Windows dialog (unlock, capture, form, grant) that differ in composition, under `design/dialog-emphasis/` | d12cef0 |
+| T2 | S1-S4 | user | User chooses the direction: `02-bold-grid.html` | n/a |
+| T3 | S1-S4 | worker | Implement `design/dialog-emphasis/02-bold-grid.html` (the specification for this dialog) per backend: Windows (bold label), tty (ANSI bold, NO_COLOR, TTY only), kdialog (`<b>` after escaping), zenity and osascript (text convention: own line); tests and docs | 071feae |
+
+## Log
+
+- L1. User: "algo que quiero que remarques es en la ventana cuando pide el ingreso de la clave para desbloquear el vault o cuando pide el ingreso de alguna credencial debe ser identificada a simple vista. yo propongo poner el texto en negrita o remarcarla de alguna manera para identificar mas rapido"
+- L2. User chose "Sacar 1.6.0 ya; esto en la siguiente (recomendado)" and selected all three: "El nombre de la credencial que se pide", "Qué se pide: desbloquear o guardar", "El proyecto o capa de destino".
+- L3. Map (explorer): the dialog model is `internal/prompt/dialogs.go` (`dialog` struct, builders), rows from `headerRows` (`prompt.go:467`). Windows WinForms (`native_powershell.go` `psFormTop`) can use `Segoe UI Semibold` per label; tty writes plain text, no ANSI and no `NO_COLOR` handling today; zenity runs with `--no-markup` (pinned by `form_test.go:40`); kdialog renders rich text after `rich()` escaping; osascript has no styling. No dialog artboards exist under `design/`.
+- L4. Constraint (AGENTS.md invariants 1, 9): the emphasis is formatting of names, labels and fixed text only; requester text stays escaped; never a value.
+- L5. T1 (worker): `design/dialog-emphasis/` with `brief.md` (task analysis), `design.json` and three artboards, each with unlock, capture to a project, capture to all projects (replace), a 2-field form, the grant question and the passphrase-retry error, plus how tty, kdialog and zenity/osascript degrade: `01-sentence-banner.html` (one sentence panel: verb, name large, layer chip), `02-bold-grid.html` (today's grid, verb heading, Secret and Saved in rows promoted; smallest change), `03-destination-strip.html` (name as hero, layer strip right above Save). Playwright ran through system Edge at 1440 and 390 px. Open points: primary button `#1C6E9E` instead of the shipped `#2E9BE0` (white text on it is about 3:1, fails AA); amber marks "all projects"; the unlock dialog has a name to emphasize only when the caller passes one (`unlock.wants`).
+- L6. User: "me gusta el 2.. es mas intuitivo y compacto y tiene toda la info.." and asked "cuando sea el idioma en espa;ol el dialogo sera en espa;ol?" (yes: every new string in the en and es catalogs, Spanish tests; names and project labels are never translated). Chosen: `02-bold-grid.html`. Primary button: "Usar #1C6E9E (recomendado)". Global layer: "Sí, ámbar con texto (recomendado)". Handoff of 02-bold-grid recorded on the canvas.
+- L7. T3 (worker) implemented 02-bold-grid on every backend, en and es; full suite 35 packages ok; real WinForms dialog rendered for project, all projects and unlock (screenshots cropped by display scaling, emphasized rows visible). Commits d12cef0 (artboards), 071feae (implementation). Native review (lineage review-0154b5c4973fae15) approved with advisory findings, left as follow-ups: the row-mark integers are compared as literals in the PowerShell script; `rowsMarked` duplicates the label padding of `rowsStyled`; `retryDialog` must keep `text` and `tail` in step; `enableANSI` leaves the console in VT mode. Not done: the grant question's rows (only its heading changed); `#E8B04A` amber not yet in `design/system.md`.
+- L8. User: "si vamos a cerrar todo asi no queda nada pendiente.."; chose "Dejarlo fuera del repo" for `odd/tasks/promo-video.md` (added to `.git/info/exclude`) and "Sí, los dos (recomendado)" (merge #70, redeploy the sync server). Follow-ups closed by a worker: the grant and permission questions use the emphasized grid (`prompt.Grid`, `ChooseGrid`/`ConfirmGrid` with a plain-text fallback); the PowerShell script compares row marks by names emitted from the Go constants; `padLabel` shares the label widths; `withNotice` keeps the retry notice in `text` and `tail`; the Windows console mode is restored after the prompt and VT mode is enabled only when bold is written; `design/system.md` names the amber destination and the `#1C6E9E` button. The project-identity follow-up (two unlinked layers with one label in one `list` section) is closed with `vault.Entry.LayerID`, never in JSON. Sync server redeployed on Dokploy: `/v1/info` reports `v1.6.0`, `remote sync` ok.
+- L9. Two more native reviews approved (review-dfbbed6e743002c8 on the refactor, review-ba92b86a670d9906 on the whole follow-up range). Closed: a table test pins the plain grant question (e5c01ef); the grid owns escaping and `escape` is idempotent, pinned by `TestEscapeIsIdempotent`, so the reason escaped by `allowGrid` and again by the grid reads the same (a7fbbe9); the label widths 10 and 11 are explained. Accepted as is: the plain question and the grid both derive from the same `[]allowItem` (one formatter per form, `allowText` and `secretRow`); joining them further would couple two layouts that differ on purpose.

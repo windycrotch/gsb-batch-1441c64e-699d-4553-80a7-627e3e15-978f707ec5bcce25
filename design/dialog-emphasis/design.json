@@ -1,0 +1,28 @@
+{
+  "title": "Dialog emphasis (Windows dialog)",
+  "brief": "Make what a QBit Vault out-of-band dialog asks recognizable at a glance: what is asked (unlock or save), the credential name and the destination layer. Windows WinForms dialog, system fonts only. States: vault unlock, single capture (project and all projects), two-field form, grant, passphrase-retry error. See brief.md for the task analysis.",
+  "feature": "odd/tasks/dialog-emphasis.md",
+  "artboards": [
+    {
+      "file": "01-sentence-banner.html",
+      "title": "Sentence banner",
+      "tradeoff": "Strongest recognition: verb, name and destination read as one line before anything else; works with system fonts via size, weight and one token color. Costs about 70 px more height and, in WinForms, a Panel with three labels (a sentence with inline bold needs separate labels; fine, they sit on their own lines). On unlock the name is secondary, so the verb leads. Weakest on tty and zenity, where a boxed banner becomes plain lines.",
+      "width": 1440,
+      "height": 2700
+    },
+    {
+      "file": "02-bold-grid.html",
+      "title": "Bold grid",
+      "tradeoff": "Smallest change and smallest code: same Labels, two set to Segoe UI Semibold at a larger size, plus a 4 px panel bar; no layout surprises and translations keep working. Less dramatic than the banner: the user still reads a table, with Secret and Saved in picked out by weight and the bar. Unlock gains a \"Needed for\" row so it shares the grid. Degrades best: the rows already exist on tty and zenity.",
+      "width": 1440,
+      "height": 2700
+    },
+    {
+      "file": "03-destination-strip.html",
+      "title": "Destination strip",
+      "tradeoff": "Best for the question \"which credential?\": the name is the largest thing on screen, and the destination sits next to the button, so it is checked at the moment of commit. Costs a different structure (hero, strip) and the most WinForms work: a full-width Panel, a 28 px Consolas label, a reordered flow. Reading order is phrase, name, input, destination, Save, so the layer is below the fold of attention on a quick glance. Grant and unlock reuse it with a different hero (unlock puts the verb in the hero; no strip, there is no layer).",
+      "width": 1440,
+      "height": 2700
+    }
+  ]
+}

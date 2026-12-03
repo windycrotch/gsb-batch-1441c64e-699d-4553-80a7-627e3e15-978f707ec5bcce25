@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "02-bold-grid.html",
+  "handoffs": {
+    "02-bold-grid.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-01T12:10:48.047Z",
+      "startedAt": "2026-12-01T12:10:57.687Z",
+      "implementedAt": "2026-12-01T13:06:10.455Z",
+      "feature": "odd/tasks/dialog-emphasis.md",
+      "note": "Implemented in internal/prompt on every backend (PR #70). Real WinForms dialog checked for project, all projects and unlock."
+    }
+  }
+}
