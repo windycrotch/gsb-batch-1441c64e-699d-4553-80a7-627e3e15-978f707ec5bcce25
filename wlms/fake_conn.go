@@ -5,6 +5,7 @@ import (
 	. "gopkg.in/check.v1"
 	"io"
 	"net"
+	"sync"
 )
 
 type FakeConn struct {
@@ -15,10 +16,11 @@ type FakeConn struct {
 	recvData_Writer *io.PipeWriter
 
 	gotClosed *bool
+	mu        *sync.Mutex
 }
 
 func NewFakeConn(c *C) FakeConn {
-	f := FakeConn{Packets: make(chan *packet.Packet, 20), gotClosed: new(bool)}
+	f := FakeConn{Packets: make(chan *packet.Packet, 20), gotClosed: new(bool), mu: new(sync.Mutex)}
 	f.sendData_Reader, f.sendData_Writer = io.Pipe()
 	f.recvData_Reader, f.recvData_Writer = io.Pipe()
 	go f.readPackets()
@@ -44,6 +46,8 @@ func (f FakeConn) ServerReader() io.Reader {
 }
 
 func (f FakeConn) GotClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return *f.gotClosed
 }
 
@@ -57,6 +61,13 @@ func (f FakeConn) Write(b []byte) (n int, err error) {
 }
 
 func (f FakeConn) Close() error {
+	// Disconnect() can be called concurrently (the connection goroutine and
+	// the shutdown loop), so the close must be safe to repeat.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if *f.gotClosed {
+		return nil
+	}
 	f.sendData_Reader.Close()
 	f.sendData_Writer.Close()
 	f.recvData_Reader.Close()

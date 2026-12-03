@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -42,21 +43,33 @@ type Server struct {
 	gamePingTimeout time.Duration
 
 	clientForgetTimeout time.Duration
-	gamePingerFactory   GamePingerFactory
-	irc                 *IRCBridgerChannels
-	relay               relayinterface.Client
+
+	// How long a game is kept around after its host connection was lost.
+	// Zero means: use clientForgetTimeout, so the default behaviour follows
+	// the existing timeout hierarchy.
+	hostedGameTimeout time.Duration
+
+	gamePingerFactory GamePingerFactory
+	irc               *IRCBridgerChannels
+	relay             relayinterface.Client
 	// The IP addresses of the wlnr instance
 	relay_address AddressPair
 
 	// A list of IPs that has been banned for some time
 	banned *list.List
+
+	// mu protects the lists above and the bookkeeping of who is in which
+	// game. It is held only for short, non blocking operations; broadcasts are
+	// done after releasing it so that a slow client can not block the whole
+	// server.
+	mu sync.RWMutex
 }
 
 type GamePingerFactory interface {
 	New(ip string, timeout time.Duration) *GamePinger
 }
 
-func (s Server) ClientSendingTimeout() time.Duration {
+func (s *Server) ClientSendingTimeout() time.Duration {
 	return s.clientSendingTimeout
 }
 
@@ -64,42 +77,62 @@ func (s *Server) SetClientSendingTimeout(d time.Duration) {
 	s.clientSendingTimeout = d
 }
 
-func (s Server) PingCycleTime() time.Duration {
+func (s *Server) PingCycleTime() time.Duration {
 	return s.pingCycleTime
 }
 func (s *Server) SetPingCycleTime(d time.Duration) {
 	s.pingCycleTime = d
 }
 
-func (s Server) GamePingTimeout() time.Duration {
+func (s *Server) GamePingTimeout() time.Duration {
 	return s.gamePingTimeout
 }
 func (s *Server) SetGamePingTimeout(v time.Duration) {
 	s.gamePingTimeout = v
 }
 
-func (s Server) GameInitialPingTimeout() time.Duration {
+func (s *Server) GameInitialPingTimeout() time.Duration {
 	return s.gameInitialPingTimeout
 }
 func (s *Server) SetGameInitialPingTimeout(v time.Duration) {
 	s.gameInitialPingTimeout = v
 }
 
-func (s Server) ClientForgetTimeout() time.Duration {
+func (s *Server) ClientForgetTimeout() time.Duration {
 	return s.clientForgetTimeout
 }
 func (s *Server) SetClientForgetTimeout(v time.Duration) {
 	s.clientForgetTimeout = v
 }
 
-func (s Server) Motd() string {
+// HostedGameTimeout is how long a game survives the loss of its host
+// connection before it is closed. If no explicit value was set, it follows
+// clientForgetTimeout so that the hosting period is part of the existing
+// timeout hierarchy (5 minutes by default).
+func (s *Server) HostedGameTimeout() time.Duration {
+	if s.hostedGameTimeout > 0 {
+		return s.hostedGameTimeout
+	}
+	if s.clientForgetTimeout > 0 {
+		return s.clientForgetTimeout
+	}
+	return 5 * time.Minute
+}
+func (s *Server) SetHostedGameTimeout(v time.Duration) {
+	s.hostedGameTimeout = v
+}
+
+// SetHostingTimeout is the name most callers use for SetHostedGameTimeout.
+func (s *Server) SetHostingTimeout(v time.Duration) { s.SetHostedGameTimeout(v) }
+
+func (s *Server) Motd() string {
 	return s.motd
 }
 func (s *Server) SetMotd(v string) {
 	s.motd = v
 }
 
-func (s Server) UserDb() UserDb {
+func (s *Server) UserDb() UserDb {
 	return s.user_db
 }
 
@@ -118,9 +151,11 @@ func (s *Server) NewGamePinger(ip string, ping_timeout time.Duration) *GamePinge
 
 func (s *Server) AddClient(client *Client) {
 	if client.Permissions() != IRC {
-		go client.Announce(*s)
+		go client.Announce(s)
 	}
+	s.mu.Lock()
 	s.clients.PushBack(client)
+	s.mu.Unlock()
 }
 
 func (s *Server) RemoveClient(client *Client) {
@@ -128,6 +163,7 @@ func (s *Server) RemoveClient(client *Client) {
 	// once.
 	cntGame := 0
 	cntIRC := 0
+	s.mu.RLock()
 	for e := s.clients.Front(); e != nil; e = e.Next() {
 		if e.Value.(*Client).Name() == client.Name() {
 			if e.Value.(*Client).Permissions() == IRC {
@@ -137,6 +173,7 @@ func (s *Server) RemoveClient(client *Client) {
 			}
 		}
 	}
+	s.mu.RUnlock()
 	if cntIRC > 1 {
 		log.Printf("Warning: IRC client %s is in the client list %d times", client.Name(), cntIRC)
 	}
@@ -145,19 +182,23 @@ func (s *Server) RemoveClient(client *Client) {
 	}
 
 	// Now remove the client for good if it is around.
+	s.mu.Lock()
 	for e := s.clients.Front(); e != nil; e = e.Next() {
 		if e.Value.(*Client) == client {
 			if client.Permissions() != IRC {
 				log.Printf("Removing client %s", client.Name())
-				go client.Announce(*s)
+				go client.Announce(s)
 			}
 			s.clients.Remove(e)
 			break
 		}
 	}
+	s.mu.Unlock()
 }
 
-func (s Server) HasClient(name string) *Client {
+func (s *Server) HasClient(name string) *Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for e := s.clients.Front(); e != nil; e = e.Next() {
 		client := e.Value.(*Client)
 		if client.Name() == name && client.Permissions() != IRC {
@@ -167,17 +208,20 @@ func (s Server) HasClient(name string) *Client {
 	return nil
 }
 
-func (s Server) HasClientObject(c *Client) bool {
+func (s *Server) HasClientObject(c *Client) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for e := s.clients.Front(); e != nil; e = e.Next() {
-		client := e.Value.(*Client)
-		if client == c {
+		if e.Value.(*Client) == c {
 			return true
 		}
 	}
 	return false
 }
 
-func (s Server) HasIRCClient(name string) *Client {
+func (s *Server) HasIRCClient(name string) *Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for e := s.clients.Front(); e != nil; e = e.Next() {
 		client := e.Value.(*Client)
 		if client.Name() == name && client.Permissions() == IRC {
@@ -187,14 +231,33 @@ func (s Server) HasIRCClient(name string) *Client {
 	return nil
 }
 
-func (s Server) FindClientsToReplace(nonce string, name string) []*Client {
+func (s *Server) allClients() []*Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res := make([]*Client, 0, s.clients.Len())
+	for e := s.clients.Front(); e != nil; e = e.Next() {
+		res = append(res, e.Value.(*Client))
+	}
+	return res
+}
+
+func (s *Server) allGames() []*Game {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	res := make([]*Game, 0, s.games.Len())
+	for e := s.games.Front(); e != nil; e = e.Next() {
+		res = append(res, e.Value.(*Game))
+	}
+	return res
+}
+
+func (s *Server) FindClientsToReplace(nonce string, name string) []*Client {
 	res := make([]*Client, 0)
 	var best *Client = nil
 
 	// Assumptions: There is at most one client where nonce and name match,
 	// there may be multiple clients with the same nonce
-	for e := s.clients.Front(); e != nil; e = e.Next() {
-		client := e.Value.(*Client)
+	for _, client := range s.allClients() {
 		if client.PendingLogin() != nil {
 			// If there already is a replacement pending for this client, there is no use adding
 			// it to this list. Either it will be replaced, or it is still active anyway
@@ -224,19 +287,18 @@ func (s Server) FindClientsToReplace(nonce string, name string) []*Client {
 	return res
 }
 
-func (s Server) NrActiveClients() int {
+func (s *Server) NrActiveClients() int {
 	count := 0
-	for e := s.clients.Front(); e != nil; e = e.Next() {
-		if e.Value.(*Client).State() == CONNECTED {
+	for _, client := range s.allClients() {
+		if client.State() == CONNECTED {
 			count++
 		}
 	}
 	return count
 }
 
-func (s Server) ForeachActiveClient(callback func(*Client)) {
-	for e := s.clients.Front(); e != nil; e = e.Next() {
-		client := e.Value.(*Client)
+func (s *Server) ForeachActiveClient(callback func(*Client)) {
+	for _, client := range s.allClients() {
 		if client.State() != CONNECTED {
 			continue
 		}
@@ -244,21 +306,27 @@ func (s Server) ForeachActiveClient(callback func(*Client)) {
 	}
 }
 
-func (s Server) AddKickedClient(c *Client) {
+func (s *Server) AddKickedClient(c *Client) {
 	ip := c.conn.RemoteAddr().(*net.TCPAddr).IP.String()
 	log.Printf("Kicking IP %v for 5 minutes", ip)
+	s.mu.Lock()
 	s.banned.PushBack(&BannedIP{ip, time.Now().Add(5 * time.Minute)})
+	s.mu.Unlock()
 }
 
-func (s Server) AddBannedClient(c *Client) {
+func (s *Server) AddBannedClient(c *Client) {
 	ip := c.conn.RemoteAddr().(*net.TCPAddr).IP.String()
 	log.Printf("Banning IP %v for 24 hours", ip)
+	s.mu.Lock()
 	s.banned.PushBack(&BannedIP{ip, time.Now().Add(24 * time.Hour)})
+	s.mu.Unlock()
 }
 
-func (s Server) IsBannedClient(c *Client) bool {
+func (s *Server) IsBannedClient(c *Client) bool {
 	ip := c.conn.RemoteAddr().(*net.TCPAddr).IP.String()
 	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for e := s.banned.Front(); e != nil; {
 		entry := e.Value.(*BannedIP)
 		e2 := e
@@ -273,23 +341,135 @@ func (s Server) IsBannedClient(c *Client) bool {
 	return false
 }
 
-func (s *Server) AddGame(game *Game) {
+// AddGame adds a game to the list of games. It returns false without adding
+// anything if a game with that name already exists, which guarantees that one
+// game name never maps to two game objects no matter how the requests are
+// interleaved.
+func (s *Server) AddGame(game *Game) bool {
+	s.mu.Lock()
+	for e := s.games.Front(); e != nil; e = e.Next() {
+		if e.Value.(*Game).Name() == game.Name() {
+			s.mu.Unlock()
+			return false
+		}
+	}
 	s.games.PushBack(game)
+	s.mu.Unlock()
 	s.BroadcastToConnectedClients("GAMES_UPDATE")
 	s.BroadcastToIrc("A new game " + game.Name() + " was opened by " + game.Host())
+	return true
 }
 
-func (s *Server) RemoveGame(game *Game) {
+func (s *Server) removeGameFromList(game *Game) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for e := s.games.Front(); e != nil; e = e.Next() {
 		if e.Value.(*Game) == game {
 			log.Printf("Removing game '%s'", game.Name())
 			s.games.Remove(e)
-			s.BroadcastToConnectedClients("GAMES_UPDATE")
+			return true
 		}
+	}
+	return false
+}
+
+// removeGameLocked takes the game out of the list and detaches all clients that
+// point at it. It must be called after the game was marked removed so it runs
+// at most once. It reports whether anything was changed.
+func (s *Server) removeGameLocked(game *Game, announce bool) {
+	// Detach everybody who still points at this game, so no client is left
+	// behind as a ghost player of a closed game. This does not touch the game
+	// itself: it is gone, players no longer matter.
+	detached := false
+	for _, client := range s.allClients() {
+		if client.detachGame(game) {
+			detached = true
+		}
+	}
+	inList := s.removeGameFromList(game)
+	if !announce || (!inList && !detached) {
+		return
+	}
+	s.BroadcastToConnectedClients("GAMES_UPDATE")
+	if detached {
+		s.BroadcastToConnectedClients("CLIENTS_UPDATE")
 	}
 }
 
-func (s Server) HasGame(name string) *Game {
+// RemoveGame removes a game and every trace of it. It is idempotent: only the
+// first caller performs the removal and broadcasts. All other close attempts
+// (duplicate GAME_DISCONNECT, the hosting timer, relay notifications) are
+// ignored, so there is exactly one GAMES_UPDATE for the removal.
+func (s *Server) RemoveGame(game *Game) {
+	if !game.markRemoved() {
+		return
+	}
+	s.removeGameLocked(game, true)
+}
+
+// CloseGame closes a game because of an explicit request, like the host
+// leaving with GAME_DISCONNECT. It also removes the game from the relay.
+func (s *Server) CloseGame(game *Game) {
+	if game.UsesRelay() {
+		s.RelayRemoveGame(game.Name())
+	}
+	s.RemoveGame(game)
+}
+
+// SuspendGameForClient suspends a game on behalf of the connection that lost
+// it. Only the connection that currently owns the game can suspend it, so a
+// late message from an old incarnation of the same player can not suspend a
+// game that was taken over again. When client is nil the current owner is used.
+// Suspending is idempotent: a game that is already hosted is left alone, so
+// duplicate notifications produce no extra broadcasts.
+func (s *Server) SuspendGameForClient(game *Game, client *Client) {
+	if game == nil {
+		return
+	}
+	if game.IsRemoved() || game.HostConnection() == nil {
+		return
+	}
+	if client == nil {
+		client = game.HostConnection()
+	}
+	if client == nil || !game.OwnsConnection(client) {
+		return
+	}
+	if game.suspend(client, s.HostedGameTimeout()) {
+		s.BroadcastToConnectedClients("GAMES_UPDATE")
+	}
+}
+
+// ReclaimGame lets the identified host take over a hosted game again. It
+// returns false if the game is not hosted anymore, belongs to somebody else or
+// if the nonce does not match. It does not broadcast; the caller decides which
+// updates to send, so a takeover during login does not cause extra messages.
+// ReclaimGame lets the identified host take over a hosted game again. It
+// returns false if the game is not hosted anymore, belongs to somebody else or
+// if the nonce does not match. It does not broadcast; the caller decides which
+// updates to send, so a takeover during login does not cause extra messages.
+func (s *Server) ReclaimGame(game *Game, client *Client) bool {
+	return game.reclaim(client, false)
+}
+
+// expireHostedGame is called when the hosting period of a game ends. The
+// generation check makes sure that only the timer belonging to the current
+// hosting period can close the game, so a takeover that races with the timer
+// always wins.
+func (s *Server) expireHostedGame(game *Game, generation uint64) {
+	if !game.claimExpiry(generation) {
+		return
+	}
+	if game.UsesRelay() {
+		s.RelayRemoveGame(game.Name())
+	}
+	log.Printf("Hosting period of game '%v' expired, removing it", game.Name())
+	s.removeGameLocked(game, true)
+}
+
+func (s *Server) HasGame(name string) *Game {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for e := s.games.Front(); e != nil; e = e.Next() {
 		game := e.Value.(*Game)
 		if game.Name() == name {
@@ -299,30 +479,51 @@ func (s Server) HasGame(name string) *Game {
 	return nil
 }
 
-func (s Server) NrGames() int {
+// HostedGameOf returns the game that is currently hosted on behalf of the given
+// host name, or nil. It is used so that the name stays reserved for its owner
+// while the game waits for the host to come back, and so a returning host can
+// be recognized without opening the game again.
+func (s *Server) HostedGameOf(hostName string) *Game {
+	for _, game := range s.allGames() {
+		if game.Host() == hostName && game.IsHosted() {
+			return game
+		}
+	}
+	return nil
+}
+
+// NameIsReservedByHostedGame reports whether the name belongs to a player who
+// currently hosts a game and is temporarily offline. Such a name must not be
+// handed to somebody else, otherwise the original host could not come back.
+func (s *Server) NameIsReservedByHostedGame(name string) bool {
+	return s.HostedGameOf(name) != nil
+}
+
+func (s *Server) NrGames() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.games.Len()
 }
 
-func (s Server) ForeachGame(callback func(*Game)) {
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		callback(e.Value.(*Game))
+func (s *Server) ForeachGame(callback func(*Game)) {
+	for _, game := range s.allGames() {
+		callback(game)
 	}
 }
 
 func (s *Server) BroadcastToConnectedClients(data ...interface{}) {
-	for e := s.clients.Front(); e != nil; e = e.Next() {
-		client := e.Value.(*Client)
+	for _, client := range s.allClients() {
 		if client.State() == CONNECTED {
 			client.SendPacket(data...)
 		}
 	}
 }
 
-func (s Server) BroadcastToIrc(message string) {
+func (s *Server) BroadcastToIrc(message string) {
 	s.BroadcastToIrcFromUser(message, "")
 }
 
-func (s Server) BroadcastToIrcFromUser(message, nick string) {
+func (s *Server) BroadcastToIrcFromUser(message, nick string) {
 	select {
 	case s.irc.messagesToIRC <- Message{
 		message: message,
@@ -414,7 +615,7 @@ func (server *Server) RelayCreateGame(name string, password string) bool {
 
 func (server *Server) RelayRemoveGame(name string) bool {
 	if !server.relay.RemoveGame(name) {
-		log.Println("ERROR: Told to remove game %s on relay but unable to do so.")
+		log.Println("ERROR: Told to remove game on relay but unable to do so.")
 		return false
 	} else {
 		return true
@@ -429,7 +630,7 @@ func (server *Server) GameConnected(name string) {
 		log.Printf(" Game '%s' is unknown, might already been closed", name)
 		return
 	}
-	game.SetState(*server, CONNECTABLE)
+	game.SetState(server, CONNECTABLE)
 }
 
 // The relay informs us that the game with the given name has been closed
@@ -440,6 +641,13 @@ func (server *Server) GameClosed(name string) {
 		// The game might have already been deleted when the host has notified us about its end
 		return
 	}
+	// The relay closing a game often is a consequence of the host connection
+	// dying. Keep the game around as hosted so the host can come back; it is
+	// recreated on the relay when that happens.
+	game.MarkRelayClosed()
+	if game.IsHosted() {
+		return
+	}
 	server.RemoveGame(game)
 }
 
@@ -447,8 +655,7 @@ func (server *Server) GameClosed(name string) {
 func (s *Server) Status() *relayinterface.ServerStatus {
 	users := 0
 	clientsInGames := 0
-	for e := s.clients.Front(); e != nil; e = e.Next() {
-		c := e.Value.(*Client)
+	for _, c := range s.allClients() {
 		if c.State() == CONNECTED && c.Permissions() != IRC {
 			users++
 			if c.Game() != nil {
@@ -458,8 +665,7 @@ func (s *Server) Status() *relayinterface.ServerStatus {
 	}
 	games := 0
 	openGames := 0
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		g := e.Value.(*Game)
+	for _, g := range s.allGames() {
 		games++
 		if g.State() == CONNECTABLE {
 			openGames++
@@ -471,7 +677,7 @@ func (s *Server) Status() *relayinterface.ServerStatus {
 		NClientsInGames: clientsInGames,
 		NGames:          games,
 		NOpenGames:      openGames,
-		}
+	}
 }
 
 func (server *Server) GetRelayAddresses() AddressPair {
@@ -567,10 +773,26 @@ func (s *Server) mainLoop() {
 			// The client will register itself if it feels the need.
 			go DealWithNewConnection(conn, s)
 		case <-s.shutdownServer:
-			for s.clients.Len() > 0 {
-				e := s.clients.Front()
-				e.Value.(*Client).Disconnect(*s)
-				s.clients.Remove(e)
+			// Clean up hosted games too: they must not survive the shutdown
+			// and must not leave ghost players behind. No broadcasts: all
+			// clients are about to be disconnected anyway.
+			for _, game := range s.allGames() {
+				if game.UsesRelay() {
+					s.RelayRemoveGame(game.Name())
+				}
+				if game.markRemoved() {
+					s.removeGameLocked(game, false)
+				}
+			}
+			for {
+				clients := s.allClients()
+				if len(clients) == 0 {
+					break
+				}
+				client := clients[0]
+				client.Disconnect(s)
+				client.moveToGame(nil, s)
+				s.RemoveClient(client)
 			}
 			close(s.acceptedConnections)
 			s.serverHasShutdown <- true
@@ -591,13 +813,12 @@ func (s *Server) mainLoop() {
 					s.RemoveGame(game)
 				}
 			})
-			for e := s.clients.Front(); e != nil; e = e.Next() {
-				client := e.Value.(*Client)
+			for _, client := range s.allClients() {
 				if client.Permissions() != IRC && client.TimeLastMessage().Before(removeBefore) {
 					log.Printf("Warning: Removing client %v, last activity at %v",
 						client.Name(), client.TimeLastMessage().Format(timeFormatString))
 					client.SendPacket("DISCONNECT", "CLIENT_TIMEOUT")
-					client.Disconnect(*s)
+					client.Disconnect(s)
 				}
 			}
 		}
