@@ -144,24 +144,26 @@ func generateEndpointConfs(endpoints []string) ([]gomavlib.Endpoint, error) {
 }
 
 var cli struct {
-	Version            bool `help:"Print version."`
-	Quiet              bool `short:"q" help:"Suppress info messages."`
-	Print              bool `help:"Print routed frames."`
-	PrintErrors        bool
-	ReadTimeout        time.Duration `help:"Timeout of read operations." default:"10s"`
-	WriteTimeout       time.Duration `help:"Timeout of write operations." default:"10s"`
-	IdleTimeout        time.Duration `help:"Disconnect idle connections after a timeout." default:"60s"`
-	HbDisable          bool          `help:"Disable heartbeats."`
-	HbVersion          int           `enum:"1,2" help:"Mavlink version of heartbeats." default:"1"`
-	HbSystemid         int           `default:"125"`
-	HbComponentid      int           `help:"Component ID of heartbeats." default:"191"`
-	HbPeriod           int           `help:"Period of heartbeats." default:"5"`
-	StreamreqDisable   bool
-	StreamreqFrequency int           `help:"Stream frequency to request." default:"4"`
-	Dump               bool          `help:"Dump telemetry to disk"`
-	DumpPath           string        `default:"dump/2006-01-02_15-04-05.tlog"`
-	DumpDuration       time.Duration `help:"Maximum duration of each dump segment" default:"1h"`
-	Endpoints          []string      `arg:"" optional:""`
+	Version             bool `help:"Print version."`
+	Quiet               bool `short:"q" help:"Suppress info messages."`
+	Print               bool `help:"Print routed frames."`
+	PrintErrors         bool
+	ReadTimeout         time.Duration `help:"Timeout of read operations." default:"10s"`
+	WriteTimeout        time.Duration `help:"Timeout of write operations." default:"10s"`
+	IdleTimeout         time.Duration `help:"Disconnect idle connections after a timeout." default:"60s"`
+	NodeIdleTimeout     time.Duration `help:"Idle period after which a silent node is treated as offline." default:"30s"`
+	NodeCleanupInterval time.Duration `help:"Interval between idle-node sweep runs." default:"10s"`
+	HbDisable           bool          `help:"Disable heartbeats."`
+	HbVersion           int           `enum:"1,2" help:"Mavlink version of heartbeats." default:"1"`
+	HbSystemid          int           `default:"125"`
+	HbComponentid       int           `help:"Component ID of heartbeats." default:"191"`
+	HbPeriod            int           `help:"Period of heartbeats." default:"5"`
+	StreamreqDisable    bool
+	StreamreqFrequency  int           `help:"Stream frequency to request." default:"4"`
+	Dump                bool          `help:"Dump telemetry to disk"`
+	DumpPath            string        `default:"dump/2006-01-02_15-04-05.tlog"`
+	DumpDuration        time.Duration `help:"Maximum duration of each dump segment" default:"1h"`
+	Endpoints           []string      `arg:"" optional:""`
 }
 
 type program struct {
@@ -280,10 +282,12 @@ func newProgram(args []string) (*program, error) {
 	}
 
 	p.messageMan = &messageman.Manager{
-		Ctx:              ctx,
-		Wg:               &p.wg,
-		StreamReqDisable: cli.StreamreqDisable,
-		Node:             p.node,
+		Ctx:                 ctx,
+		Wg:                  &p.wg,
+		StreamReqDisable:    cli.StreamreqDisable,
+		Node:                p.node,
+		NodeIdleTimeout:     cli.NodeIdleTimeout,
+		NodeCleanupInterval: cli.NodeCleanupInterval,
 	}
 	err = p.messageMan.Initialize()
 	if err != nil {

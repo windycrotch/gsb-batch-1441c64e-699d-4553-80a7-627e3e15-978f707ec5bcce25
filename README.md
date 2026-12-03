@@ -193,25 +193,38 @@ Arguments:
                        tcpc:dest_ip:port (tcp, client mode)
 
 Flags:
-  -h, --help                                         Show context-sensitive help.
-      --version                                      Print version.
-  -q, --quiet                                        Suppress info messages.
-      --print                                        Print routed frames.
-      --print-errors                                 Print parse errors singularly, instead of printing only their quantity every 5 seconds.
-      --read-timeout=10s                             Timeout of read operations.
-      --write-timeout=10s                            Timeout of write operations.
-      --idle-timeout=60s                             Disconnect idle connections after a timeout.
-      --hb-disable                                   Disable heartbeats.
-      --hb-version=1                                 Mavlink version of heartbeats.
-      --hb-systemid=125                              System ID of heartbeats. It is recommended to set a different system id for each router in the network.
-      --hb-componentid=191                           Component ID of heartbeats.
-      --hb-period=5                                  Period of heartbeats.
-      --streamreq-disable                            Do not request streams to Ardupilot devices, that need an explicit request in order to emit telemetry streams. This task
-                                                     is usually delegated to the router, in order to avoid conflicts when multiple ground stations are active.
-      --streamreq-frequency=4                        Stream frequency to request.
-      --dump                                         Dump telemetry to disk
-      --dump-path="dump/2006-01-02_15-04-05.tlog"    Path of dump segments, in Golang's time.Format() format
-      --dump-duration=1h                             Maximum duration of each dump segment
+  -h, --help                     Show context-sensitive help.
+      --version                  Print version.
+  -q, --quiet                    Suppress info messages.
+      --print                    Print routed frames.
+      --print-errors             Print parse errors singularly, instead of
+                                 printing only their quantity every 5 seconds.
+      --read-timeout=10s         Timeout of read operations.
+      --write-timeout=10s        Timeout of write operations.
+      --idle-timeout=60s         Disconnect idle connections after a timeout.
+      --node-idle-timeout=30s    Idle period after which a silent node is
+                                 treated as offline.
+      --node-cleanup-interval=10s
+                                 Interval between idle-node sweep runs.
+      --hb-disable               Disable heartbeats.
+      --hb-version=1             Mavlink version of heartbeats.
+      --hb-systemid=125          System ID of heartbeats. It is recommended to
+                                 set a different system id for each router in
+                                 the network.
+      --hb-componentid=191       Component ID of heartbeats.
+      --hb-period=5              Period of heartbeats.
+      --streamreq-disable        Do not request streams to Ardupilot devices,
+                                 that need an explicit request in order to
+                                 emit telemetry streams. This task is usually
+                                 delegated to the router, in order to avoid
+                                 conflicts when multiple ground stations are
+                                 active.
+      --streamreq-frequency=4    Stream frequency to request.
+      --dump                     Dump telemetry to disk
+      --dump-path="dump/2006-01-02_15-04-05.tlog"
+                                 Path of dump segments, in Golang's
+                                 time.Format() format
+      --dump-duration=1h         Maximum duration of each dump segment
 ```
 
 ## Compile from source
