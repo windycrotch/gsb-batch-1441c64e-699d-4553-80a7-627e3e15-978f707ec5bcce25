@@ -113,9 +113,17 @@ func (s *stubConsumer) IsTargetAccountAllowed(context.Context, string) (bool, er
 	return true, nil
 }
 
+func (s *stubConsumer) IsTargetAccountAllowedForConfig(context.Context, *config.Config, string) (bool, error) {
+	return true, nil
+}
+
 func (s *stubConsumer) GetRoleTags(context.Context, string) (map[string]string, error) {
 	s.assumeCalls++
 	return nil, nil
+}
+
+func (s *stubConsumer) GetRoleTagsForConfig(_ context.Context, _ *config.Config, roleARN string) (map[string]string, error) {
+	return s.GetRoleTags(context.Background(), roleARN)
 }
 
 func (s *stubConsumer) AssumeRole(_ context.Context, _, sessionName string, _ *string, duration *int32, _ []types.Tag) (*types.Credentials, error) {
@@ -125,6 +133,10 @@ func (s *stubConsumer) AssumeRole(_ context.Context, _, sessionName string, _ *s
 		s.duration = *duration
 	}
 	return &types.Credentials{}, nil
+}
+
+func (s *stubConsumer) AssumeRoleForConfig(ctx context.Context, _ *config.Config, _, sessionName string, _ *string, duration *int32, tags []types.Tag) (*types.Credentials, error) {
+	return s.AssumeRole(ctx, "", sessionName, nil, duration, tags)
 }
 
 type stubExtractor struct{ claims *gtypes.Claims }

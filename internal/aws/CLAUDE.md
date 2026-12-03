@@ -15,6 +15,7 @@ This file is a map plus the rules code cannot state. Read `consumer.go` before c
 - `AssumeRole` is always direct hub → target with the warden's own credentials; spoke credentials are only for `GetRoleTags`.
 - Cross-account is fail-closed: `cross_account` disabled or account not allowed is an error, in `AssumeRole`, `AssumeRoleWithWebIdentity` and `GetRoleTags` alike.
 - `GetRoleTags` checks the account against live config before its cache.
+- The `...ForConfig` methods (`IsTargetAccountAllowedForConfig`, `GetRoleTagsForConfig`, `AssumeRoleForConfig`) evaluate the request-pinned snapshot instead of the live config source; the handler always uses them so an in-flight reload cannot change a request's rules. Plain methods remain for non-request callers and delegate with the live config.
 - STS fails (does not clamp) a chained `AssumeRole` over 1h; the consumer clamps first.
 - S3 reads are capped at `max_config_bytes`; over-cap is an error, never a truncation. `GetS3Object` callers close the body.
 - Session names are fitted with the `utils` STS helpers: substitute, never delete characters.

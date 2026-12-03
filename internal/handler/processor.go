@@ -98,17 +98,19 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 	r.provider.RefreshIfDue(ctx)
 	cfg := r.provider.Get()
 
-	// One config generation for both extraction and authorization.
+	// One config generation for extraction, authorization and issuance: the
+	// snapshot is never re-read from the provider for the rest of this request.
 	input.Config = cfg
 
 	jwtMode := inputMode(input)
 	logevent.Debug(ctx, log, logevent.TokenExtract, "extracting claims", slog.String("jwtMode", jwtMode))
 
 	rec := &auditRecord{
-		RequestID:     requestID,
-		Frontend:      r.frontend,
-		JWTMode:       jwtMode,
-		RequestedRole: requestData.Role,
+		RequestID:        requestID,
+		Frontend:         r.frontend,
+		JWTMode:          jwtMode,
+		RequestedRole:    requestData.Role,
+		ConfigGeneration: cfg.Generation(),
 	}
 	rec.SourceIP, _ = ctx.Value(SourceIPContextKey).(string)
 	rec.SourceIPFrom, _ = ctx.Value(SourceIPSourceContextKey).(string)
@@ -143,6 +145,9 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 		if fresh := r.provider.Get(); fresh != cfg {
 			cfg = fresh
 			input.Config, o.cfg = cfg, cfg
+			// The swap happens before authorization, so the record names the
+			// single generation every later stage will use.
+			rec.ConfigGeneration = cfg.Generation()
 			authed := claims
 			if claims, err = r.extractor.Extract(ctx, input); err != nil {
 				rec.setIdentity(cfg, authed)
@@ -169,7 +174,7 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 	log = o.log
 
 	// IsTargetAccountAllowed encodes disabled-means-hub-only (fail closed).
-	ok, aerr := r.consumer.IsTargetAccountAllowed(ctx, requestedRole)
+	ok, aerr := r.consumer.IsTargetAccountAllowedForConfig(ctx, cfg, requestedRole)
 	if aerr != nil {
 		rec.setErrorReason("account_check", aerr)
 		return nil, r.deny(ctx, o, "Account allow-list check failed", ErrAssumeRoleFailed, rec.reasonAttr(cfg.LogClaimValues))
@@ -204,7 +209,7 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 	mayTagAuth := !allowed && cfg.TagAuthMayGrant(requestedRole)
 	lookupFailed, lookupTransient := false, false
 	if mayTagAuth {
-		roleTags, terr := r.consumer.GetRoleTags(ctx, requestedRole)
+		roleTags, terr := r.consumer.GetRoleTagsForConfig(ctx, cfg, requestedRole)
 		if terr != nil {
 			lookupFailed = true
 			lookupTransient = aws.IsTransient(terr)
@@ -298,7 +303,7 @@ func (r *RequestProcessor) issueAssumeRole(ctx context.Context, o *authzOutcome,
 	if err != nil {
 		return nil, err
 	}
-	credentials, err := r.consumer.AssumeRole(ctx, requestedRole, sessionName, sessionPolicy, &duration, tags)
+	credentials, err := r.consumer.AssumeRoleForConfig(ctx, cfg, requestedRole, sessionName, sessionPolicy, &duration, tags)
 	if errors.Is(err, aws.ErrAccountNotAllowed) {
 		return nil, r.refuse(ctx, o, "account_check", reasonAccountNotAllowed, "Target account not allowed", ErrAccountNotAllowed)
 	}

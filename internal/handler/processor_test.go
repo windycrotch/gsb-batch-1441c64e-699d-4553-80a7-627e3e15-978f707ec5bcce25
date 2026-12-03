@@ -181,8 +181,14 @@ func (f *fakeConsumer) GetRoleTags(context.Context, string) (map[string]string, 
 	f.tagCalls++
 	return f.tags, f.tagsErr
 }
+func (f *fakeConsumer) GetRoleTagsForConfig(_ context.Context, _ *config.Config, _ string) (map[string]string, error) {
+	return f.GetRoleTags(context.Background(), "")
+}
 func (f *fakeConsumer) IsTargetAccountAllowed(context.Context, string) (bool, error) {
 	return f.allowAccount, f.allowAccountErr
+}
+func (f *fakeConsumer) IsTargetAccountAllowedForConfig(_ context.Context, _ *config.Config, roleArn string) (bool, error) {
+	return f.IsTargetAccountAllowed(context.Background(), roleArn)
 }
 func (f *fakeConsumer) AssumeRoleWithWebIdentity(_ context.Context, role, name, token string, policy *string, duration int32) (*ststypes.Credentials, error) {
 	f.wiCalls++
@@ -223,6 +229,9 @@ func (f *fakeConsumer) AssumeRole(_ context.Context, roleARN, sessionName string
 		return nil, f.assumeErr
 	}
 	return f.assumeOut, nil
+}
+func (f *fakeConsumer) AssumeRoleForConfig(ctx context.Context, _ *config.Config, roleARN, sessionName string, policy *string, duration *int32, tags []ststypes.Tag) (*ststypes.Credentials, error) {
+	return f.AssumeRole(ctx, roleARN, sessionName, policy, duration, tags)
 }
 
 func baseTagCfg(t *testing.T) *config.Config {
@@ -675,17 +684,21 @@ func TestHotReload_AuthorizationDecisionFollowsRemoteConfig(t *testing.T) {
 	payload.Store(&v1)
 
 	base := auditTestCfg(t, false, false)
-	// A 1ns interval makes every request due for a refresh, so the test does not
-	// depend on wall-clock timing to observe the reload.
+	// An injected clock makes the reload cadence deterministic: a 1ns interval
+	// alone still depends on wall-clock resolution (Windows ticks at ~15ms),
+	// so the clock is advanced past the interval before each request instead.
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
 	provider := config.NewProvider(base, time.Nanosecond, "json", func(context.Context) ([]byte, error) {
 		return []byte(*payload.Load()), nil
-	})
+	}, config.WithClock(func() time.Time { return time.Unix(0, now.Load()) }))
 	require.NoError(t, provider.Refresh(context.Background()))
 
 	proc := handler.NewRequestProcessor(provider, mockConsumer(t),
 		&fixedExtractor{claims: allowClaims("org/repo")}, &fakeAuditSink{}, "test")
 
 	assume := func(role string) error {
+		now.Add(int64(time.Second))
 		_, err := proc.ProcessRequest(context.Background(),
 			&handler.RequestData{Role: role},
 			validator.ExtractionInput{Token: "t"}, "req-hot-reload", slog.Default())

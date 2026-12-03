@@ -121,7 +121,13 @@ func (c *driftConsumer) GetS3ObjectIfChanged(context.Context, string, string, st
 func (c *driftConsumer) GetRoleTags(context.Context, string) (map[string]string, error) {
 	return nil, nil
 }
+func (c *driftConsumer) GetRoleTagsForConfig(context.Context, *config.Config, string) (map[string]string, error) {
+	return nil, nil
+}
 func (c *driftConsumer) IsTargetAccountAllowed(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (c *driftConsumer) IsTargetAccountAllowedForConfig(context.Context, *config.Config, string) (bool, error) {
 	return true, nil
 }
 func (c *driftConsumer) AssumeRoleWithWebIdentity(context.Context, string, string, string, *string, int32) (*ststypes.Credentials, error) {
@@ -136,6 +142,9 @@ func (c *driftConsumer) AssumeRole(_ context.Context, roleARN, _ string, _ *stri
 		AccessKeyId: awssdk.String("AKIA"), SecretAccessKey: awssdk.String("s"),
 		SessionToken: awssdk.String("t"), Expiration: awssdk.Time(time.Now().Add(time.Hour)),
 	}, nil
+}
+func (c *driftConsumer) AssumeRoleForConfig(ctx context.Context, _ *config.Config, roleARN, sessionName string, policy *string, duration *int32, tags []ststypes.Tag) (*ststypes.Credentials, error) {
+	return c.AssumeRole(ctx, roleARN, sessionName, policy, duration, tags)
 }
 
 // delayedValidator embeds the real *validator.TokenValidator (so it still

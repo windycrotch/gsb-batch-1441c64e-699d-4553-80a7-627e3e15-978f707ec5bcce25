@@ -70,7 +70,13 @@ func (f *vRecorder) GetRoleTags(context.Context, string) (map[string]string, err
 	f.tagAuthCalled++
 	return f.tags, f.tagsErr
 }
+func (f *vRecorder) GetRoleTagsForConfig(_ context.Context, _ *config.Config, roleARN string) (map[string]string, error) {
+	return f.GetRoleTags(context.Background(), roleARN)
+}
 func (f *vRecorder) IsTargetAccountAllowed(context.Context, string) (bool, error) {
+	return f.allowAccount, nil
+}
+func (f *vRecorder) IsTargetAccountAllowedForConfig(_ context.Context, _ *config.Config, _ string) (bool, error) {
 	return f.allowAccount, nil
 }
 func (f *vRecorder) AssumeRoleWithWebIdentity(context.Context, string, string, string, *string, int32) (*ststypes.Credentials, error) {
@@ -86,6 +92,9 @@ func (f *vRecorder) AssumeRole(_ context.Context, roleARN, _ string, policy *str
 		AccessKeyId: aws.String("AKIA"), SecretAccessKey: aws.String("s"),
 		SessionToken: aws.String("t"), Expiration: aws.Time(time.Now().Add(time.Hour)),
 	}, nil
+}
+func (f *vRecorder) AssumeRoleForConfig(ctx context.Context, _ *config.Config, roleARN, sessionName string, policy *string, duration *int32, tags []ststypes.Tag) (*ststypes.Credentials, error) {
+	return f.AssumeRole(ctx, roleARN, sessionName, policy, duration, tags)
 }
 
 type stringReader string

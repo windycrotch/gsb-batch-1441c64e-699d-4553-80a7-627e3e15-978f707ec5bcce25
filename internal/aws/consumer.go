@@ -26,11 +26,19 @@ import (
 // AwsConsumerInterface encapsulates all actions performs with the AWS services
 type AwsConsumerInterface interface {
 	AssumeRole(ctx context.Context, roleARN, sessionName string, sessionPolicy *string, duration *int32, tags []types.Tag) (*types.Credentials, error)
+	AssumeRoleForConfig(ctx context.Context, cfg *gtvcfg.Config, roleARN, sessionName string, sessionPolicy *string, duration *int32, tags []types.Tag) (*types.Credentials, error)
 	AssumeRoleWithWebIdentity(ctx context.Context, roleARN, sessionName, token string, policy *string, duration int32) (*types.Credentials, error)
 	GetS3Object(ctx context.Context, bucket, key string) (io.ReadCloser, error)
 	GetS3ObjectIfChanged(ctx context.Context, bucket, key, prevETag, expectedOwner string) (data []byte, etag string, err error)
 	GetRoleTags(ctx context.Context, roleARN string) (map[string]string, error)
+	// GetRoleTagsForConfig reads role tags against the request-pinned config
+	// snapshot, so a concurrent reload cannot change the cross-account rules
+	// mid-request.
+	GetRoleTagsForConfig(ctx context.Context, cfg *gtvcfg.Config, roleARN string) (map[string]string, error)
 	IsTargetAccountAllowed(ctx context.Context, roleArn string) (bool, error)
+	// IsTargetAccountAllowedForConfig applies the pinned snapshot's
+	// cross_account rule rather than whatever a reload just published.
+	IsTargetAccountAllowedForConfig(ctx context.Context, cfg *gtvcfg.Config, roleArn string) (bool, error)
 }
 
 // cachedCreds holds spoke credentials for an account until shortly before expiry.
@@ -101,7 +109,11 @@ func (a *AwsConsumer) SessionName(ctx context.Context, name string) string {
 
 // spokeCredsFor returns cached spoke-role credentials for account; (nil, nil) for the hub or with cross-account off.
 func (a *AwsConsumer) spokeCredsFor(ctx context.Context, account string) (aws.CredentialsProvider, error) {
-	cfg := a.cfg()
+	return a.spokeCredsForConfig(ctx, a.cfg(), account)
+}
+
+// spokeCredsForConfig resolves spoke credentials against the request-pinned config snapshot.
+func (a *AwsConsumer) spokeCredsForConfig(ctx context.Context, cfg *gtvcfg.Config, account string) (aws.CredentialsProvider, error) {
 	if cfg == nil || cfg.CrossAccount == nil || !cfg.CrossAccount.Enabled {
 		return nil, nil
 	}
@@ -246,8 +258,25 @@ func credentialsComplete(cr *types.Credentials) bool {
 	return cr != nil && aws.ToString(cr.AccessKeyId) != "" && aws.ToString(cr.SecretAccessKey) != "" && aws.ToString(cr.SessionToken) != ""
 }
 
+// cfgOrDefault returns cfg when the caller pinned a snapshot, else the live config.
+func cfgOrDefault(pinned *gtvcfg.Config, fallback func() *gtvcfg.Config) *gtvcfg.Config {
+	if pinned != nil {
+		return pinned
+	}
+	return fallback()
+}
+
 // AssumeRole assumes roleArn with the caller-built session tags attached as given.
 func (a *AwsConsumer) AssumeRole(ctx context.Context, roleArn, sessionName string, sessionPolicy *string, duration *int32, tags []types.Tag) (*types.Credentials, error) {
+	return a.assumeRole(ctx, a.cfg(), roleArn, sessionName, sessionPolicy, duration, tags)
+}
+
+// AssumeRoleForConfig assumes roleArn enforcing the request-pinned config snapshot.
+func (a *AwsConsumer) AssumeRoleForConfig(ctx context.Context, cfg *gtvcfg.Config, roleArn, sessionName string, sessionPolicy *string, duration *int32, tags []types.Tag) (*types.Credentials, error) {
+	return a.assumeRole(ctx, cfgOrDefault(cfg, a.cfg), roleArn, sessionName, sessionPolicy, duration, tags)
+}
+
+func (a *AwsConsumer) assumeRole(ctx context.Context, cfg *gtvcfg.Config, roleArn, sessionName string, sessionPolicy *string, duration *int32, tags []types.Tag) (*types.Credentials, error) {
 	if roleArn == "" {
 		return nil, errors.New("roleArn cannot be empty")
 	}
@@ -289,7 +318,7 @@ func (a *AwsConsumer) AssumeRole(ctx context.Context, roleArn, sessionName strin
 	}
 
 	// Transitive so ABAC survives further role chaining by the target role.
-	if cfg := a.cfg(); cfg != nil && cfg.SessionTagsTransitive {
+	if cfg != nil && cfg.SessionTagsTransitive {
 		if keys := TransitiveKeys(assumeRoleInput.Tags); len(keys) > 0 {
 			assumeRoleInput.TransitiveTagKeys = keys
 		}
@@ -306,7 +335,7 @@ func (a *AwsConsumer) AssumeRole(ctx context.Context, roleArn, sessionName strin
 		return nil, fmt.Errorf("resolve caller identity: %w", err)
 	}
 
-	if !targetAllowed(a.cfg(), account, hub) {
+	if !targetAllowed(cfg, account, hub) {
 		return nil, fmt.Errorf("%w: %s", ErrAccountNotAllowed, roleArn)
 	}
 
@@ -434,6 +463,16 @@ func accountAllowed(cfg *gtvcfg.Config, account, hub string) bool {
 
 // IsTargetAccountAllowed reports whether roleArn's account passes the cross_account rule.
 func (a *AwsConsumer) IsTargetAccountAllowed(ctx context.Context, roleArn string) (bool, error) {
+	return a.isTargetAccountAllowedForConfig(ctx, a.cfg(), roleArn)
+}
+
+// IsTargetAccountAllowedForConfig applies the pinned snapshot's cross_account rule.
+func (a *AwsConsumer) IsTargetAccountAllowedForConfig(ctx context.Context, cfg *gtvcfg.Config, roleArn string) (bool, error) {
+	return a.isTargetAccountAllowedForConfig(ctx, cfgOrDefault(cfg, a.cfg), roleArn)
+}
+
+// isTargetAccountAllowedForConfig evaluates the rule against cfg, which must be non-nil.
+func (a *AwsConsumer) isTargetAccountAllowedForConfig(ctx context.Context, cfg *gtvcfg.Config, roleArn string) (bool, error) {
 	account, _, err := utils.ParseRoleARN(roleArn)
 	if err != nil {
 		return false, err
@@ -442,7 +481,7 @@ func (a *AwsConsumer) IsTargetAccountAllowed(ctx context.Context, roleArn string
 	if err != nil {
 		return false, fmt.Errorf("resolve hub account: %w", err)
 	}
-	return targetAllowed(a.cfg(), account, hub), nil
+	return targetAllowed(cfg, account, hub), nil
 }
 
 // targetAllowed is the cross_account rule: disabled means hub-only.
@@ -471,8 +510,17 @@ type cachedMiss struct {
 
 // GetRoleTags returns roleARN's IAM tags, read with spoke credentials when cross-account.
 func (a *AwsConsumer) GetRoleTags(ctx context.Context, roleARN string) (map[string]string, error) {
-	// Checked against the live config before the cache so a revoked account is refused immediately.
-	allowed, err := a.IsTargetAccountAllowed(ctx, roleARN)
+	return a.getRoleTags(ctx, a.cfg(), roleARN)
+}
+
+// GetRoleTagsForConfig reads role tags against the request-pinned config snapshot.
+func (a *AwsConsumer) GetRoleTagsForConfig(ctx context.Context, cfg *gtvcfg.Config, roleARN string) (map[string]string, error) {
+	return a.getRoleTags(ctx, cfgOrDefault(cfg, a.cfg), roleARN)
+}
+
+func (a *AwsConsumer) getRoleTags(ctx context.Context, cfg *gtvcfg.Config, roleARN string) (map[string]string, error) {
+	// Checked against the pinned snapshot before the cache so a revoked account is refused immediately.
+	allowed, err := a.isTargetAccountAllowedForConfig(ctx, cfg, roleARN)
 	if err != nil {
 		return nil, err
 	}
@@ -500,7 +548,7 @@ func (a *AwsConsumer) GetRoleTags(ctx context.Context, roleARN string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	creds, err := a.spokeCredsFor(ctx, account)
+	creds, err := a.spokeCredsForConfig(ctx, cfg, account)
 	if err != nil {
 		return nil, err
 	}

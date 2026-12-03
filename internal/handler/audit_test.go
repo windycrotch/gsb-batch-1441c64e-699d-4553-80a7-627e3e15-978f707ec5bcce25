@@ -76,6 +76,20 @@ func (f *fakeAuditSink) last(t *testing.T) map[string]any {
 	return m
 }
 
+// RecordsCopy returns decoded copies of every recorded decision, safe to read after writes have finished.
+func (f *fakeAuditSink) RecordsCopy(t *testing.T) []map[string]any {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]any, 0, len(f.records))
+	for _, raw := range f.records {
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		out = append(out, m)
+	}
+	return out
+}
+
 // auditTestCfg builds a minimal config with one issuer/role mapping for
 // "org/repo", toggling the two audit-related knobs under test.
 func auditTestCfg(t *testing.T, auditRequired, logClaimValues bool) *config.Config {
@@ -1130,6 +1144,12 @@ func (l *leakyConsumer) AssumeRole(_ context.Context, roleARN, _ string, _ *stri
 		return nil, l.assumeErr
 	}
 	return l.assumeOut, nil
+}
+
+// AssumeRoleForConfig must fail identically: the request pipeline pins its
+// config snapshot and calls this variant rather than AssumeRole.
+func (l *leakyConsumer) AssumeRoleForConfig(ctx context.Context, _ *config.Config, roleARN, sessionName string, policy *string, duration *int32, tags []ststypes.Tag) (*ststypes.Credentials, error) {
+	return l.AssumeRole(ctx, roleARN, sessionName, policy, duration, tags)
 }
 
 // --- 1. audit_required fail-closed vs. the REAL s3logger sink ---

@@ -15,7 +15,7 @@ This file is a map plus the rules code cannot state. Read `processor.go` top to 
 
 ## Rules
 
-- One `cfg := provider.Get()` per request, passed as `input.Config`; extraction and authorization must see the same generation.
+- One `cfg := provider.Get()` per request, passed as `input.Config`; extraction and authorization must see the same generation. The same `*Config` is then passed to every snapshot-aware consumer call (`...ForConfig`) through issuance: never re-read the provider mid-request. A successful Provider swap stamps a new `cfg.Generation()`, recorded as `configGeneration` on the audit record.
 - Claims enter only through `ClaimsExtractorInterface`; adapters never call the validator. Delegated adapters use `ParseRoleOnlyRequestBody`.
 - Failures are sentinel errors in `types.go`, mapped only by `classifyError`.
 - Log through `logevent` with the request logger and `ctx`; never token material. Claim values go through `subjectAttr` / `cfg.LogClaimValues`.

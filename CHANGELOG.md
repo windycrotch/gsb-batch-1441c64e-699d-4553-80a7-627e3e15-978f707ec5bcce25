@@ -10,12 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `validate -strict` exits 1 on any warning (ignored unknown key, shadowed grant, inactive audit trail), for CI gating.
 - `validate -sources DIR` reads every `s3://` source from `DIR/KEY`, so a config repo validates without S3 access.
+- Each published config snapshot now carries a monotonic `configGeneration`, recorded on every audit decision (and the CloudWatch decision line): it names the one generation a request used from claim extraction through credential issuance.
 
 ### Changed
 
 - An invalid `cache` block (unknown `type`, missing table, bucket or prefix) is a `Validate()` error, so `cmd/validate` catches it instead of the Lambda cold start.
 - `cmd/validate` runs the service's cold start itself, minus network warm-ups, so it rejects exactly what the Lambda rejects; `cache.NewCache` reuses `Cache.Validate`.
 - `make fmt` applies `go fix` modernizers; CI fails when `go fix` would still rewrite code.
+- A request is now bound to a single config snapshot for its whole lifetime: the account guard, tag-auth role-tag read, session-tag/transitivity settings and the final AssumeRole all use the snapshot captured at request entry, so a hot reload landing mid-request can no longer mix two generations' mappings, policies or tags. A reload whose validation fails still leaves the last-good snapshot (and its denials) in place and never mints a generation.
+- Tag-auth lookup failures keep failing closed: retryable faults (throttling, server, connection/timeout) answer `503 role_tags_unavailable` without issuing credentials, while deterministic refusals (access denied, missing role) answer `403`; the snapshot-aware consumer methods make that decision against the request's pinned config.
 
 ### Documentation
 

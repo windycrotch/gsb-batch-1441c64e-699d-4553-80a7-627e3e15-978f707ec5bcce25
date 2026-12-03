@@ -27,3 +27,4 @@ This file is a map plus the rules code cannot state. Read the source and the nam
 - Viper lower-cases config keys; claim names are matched exact, then case-folded.
 - Unknown nested keys are load errors (`rejectUnusedKeys`); top-level ones only warn.
 - Frozen across reloads: `jwt_validation.mode`, every `idp` key except `enabled`/`only`, and the base-only S3/size keys.
+- Every Provider publication (`publish`) stamps a monotonic `Config.generation` (unexported; read via `Generation()`). A failed/skipped refresh never reaches `publish`, so the last-good snapshot keeps its number; `generation` is `json:"-"` like the other rebuilt caches. `TestProvider_FailedRefreshKeepsGeneration`.

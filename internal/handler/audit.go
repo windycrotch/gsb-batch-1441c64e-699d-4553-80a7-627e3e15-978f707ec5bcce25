@@ -48,11 +48,14 @@ type auditRecord struct {
 	Audience []string `json:"audience,omitempty"`
 
 	// MatchedVia: "explicit" (role_mappings/role_groups) or "tag-auth". Allow only.
-	MatchedVia    string `json:"matchedVia,omitempty"`
-	RequestedRole string `json:"requestedRole,omitempty"`
-	GrantedRole   string `json:"grantedRole,omitempty"` // allow only
-	AccountID     string `json:"accountId,omitempty"`
-	SessionName   string `json:"sessionName,omitempty"` // actual STS session name used; allow only
+	MatchedVia string `json:"matchedVia,omitempty"`
+	// ConfigGeneration is the config snapshot every stage of this request used;
+	// an in-flight reload never splits a request across generations.
+	ConfigGeneration uint64 `json:"configGeneration,omitempty"`
+	RequestedRole    string `json:"requestedRole,omitempty"`
+	GrantedRole      string `json:"grantedRole,omitempty"` // allow only
+	AccountID        string `json:"accountId,omitempty"`
+	SessionName      string `json:"sessionName,omitempty"` // actual STS session name used; allow only
 
 	TokenID                  string `json:"tokenId,omitempty"`
 	IdPSessionCapSeconds     *int   `json:"idpSessionCapSeconds,omitempty"`
@@ -163,6 +166,9 @@ func auditLogAttrs(rec *auditRecord, logClaimValues bool) []slog.Attr {
 	appendIf("sourceIdentity", rec.SourceIdentity)
 	appendIf("sessionNameSource", rec.SessionNameSource)
 	appendIf("accessKeyId", rec.AccessKeyID)
+	if rec.ConfigGeneration > 0 {
+		attrs = append(attrs, slog.Uint64("configGeneration", rec.ConfigGeneration))
+	}
 	if rec.DurationSeconds > 0 {
 		attrs = append(attrs, slog.Int("durationSeconds", rec.DurationSeconds))
 	}

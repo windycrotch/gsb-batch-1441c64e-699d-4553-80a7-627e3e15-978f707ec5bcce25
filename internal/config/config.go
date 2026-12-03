@@ -317,6 +317,12 @@ type Config struct {
 	index                    authzIndex                 `mapstructure:"-" json:"-"` // per-issuer owner-bucketed index over effective (see index.go)
 	mappedRoles              map[string]struct{}        `mapstructure:"-" json:"-"` // mappedRoleKey of every role a mapping names; tag-auth never grants these
 	auditable                map[string]map[string]bool `mapstructure:"-" json:"-"` // per-issuer claim names the config references (see auditable.go)
+
+	// generation identifies the config snapshot a Provider published; 0 marks a
+	// config never published (a hand-built test config or the pre-refresh base).
+	// Not serialized: reload deep-copies through JSON, and the Provider restamps
+	// every snapshot it stores.
+	generation uint64 `mapstructure:"-" json:"-"`
 }
 
 // envKeyReplacer must match the SetEnvKeyReplacer configured in LoadConfig.
@@ -914,6 +920,9 @@ func (c *Config) LeewayOrDefault() time.Duration {
 func (c *Config) AuditEnforced() bool {
 	return c.AuditRequired && c.LogToS3 && c.LogBucket != ""
 }
+
+// Generation is the Provider-assigned snapshot number; 0 means this config was never published by a Provider.
+func (c *Config) Generation() uint64 { return c.generation }
 
 // Validate checks if the configuration is valid.
 func (c *Config) Validate() error {
