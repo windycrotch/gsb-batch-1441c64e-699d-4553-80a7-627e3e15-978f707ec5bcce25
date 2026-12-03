@@ -123,16 +123,12 @@ func (w *Web) ViewDialog(c *gin.Context) {
 // @Security BearerAuth
 // @Router /ws/log [get]
 func (w *Web) LogWSSHandler(c *gin.Context) {
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения в LogWSSHandler: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	// Проверяем параметры запроса для аутентификации
 	userID, ok := getUserID(c)

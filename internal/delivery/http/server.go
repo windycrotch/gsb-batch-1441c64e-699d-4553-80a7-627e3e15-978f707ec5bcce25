@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -160,11 +161,17 @@ type Web struct {
 	readyMu     sync.RWMutex
 	readyChecks []func(context.Context) error
 	// Rate limiting
-	limiterMu sync.Mutex
-	limiters  map[uint64]*struct {
-		l    *rate.Limiter
-		seen time.Time
-	}
+	limiters *limiterStore
+	// Остановка процесса: draining-флаг и реестр активных WS-соединений.
+	lifecycle  lifecycleState
+	wsRegistry *wsRegistry
+	// Ленивая инициализация компонентов жизненного цикла (позволяет
+	// использовать нулевое значение Web в тестах).
+	initOnce sync.Once
+	// Базовый контекст HTTP-сервера. Отменяется после grace period, когда
+	// запросы, всё ещё выполняющиеся, должны быть завершены.
+	httpCtx    context.Context
+	httpCancel context.CancelFunc
 	// HTTP-сервер (для graceful shutdown).
 	srv *http.Server
 	// Временное состояние TOTP
@@ -179,23 +186,62 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-func upgradeWebSocket(c *gin.Context) (*websocket.Conn, error) {
-	protocols := c.Request.Header.Get("Sec-WebSocket-Protocol")
-	if protocols != "" {
-		parts := strings.Split(protocols, ",")
-		subprotocols := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if t := strings.TrimSpace(p); t != "" {
-				subprotocols = append(subprotocols, t)
-			}
-		}
-		cu := websocket.Upgrader{
-			CheckOrigin:  func(r *http.Request) bool { return true },
-			Subprotocols: subprotocols,
-		}
-		return cu.Upgrade(c.Writer, c.Request, nil)
+var errWSShuttingDown = errors.New("server is shutting down: websocket upgrade rejected")
+
+// upgradeWebSocket апгрейдит соединение до WebSocket и регистрирует его в
+// реестре жизненного цикла. Если процесс уже остановлен, upgrade отклоняется.
+// Каждый WS-хендлер обязан освобождать соединение через w.releaseWS.
+func (w *Web) upgradeWebSocket(c *gin.Context) (*websocket.Conn, error) {
+	if w.Draining() {
+		// Остановка началась до upgrade: отвечаем 503, не апгрейдим.
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+			"status": "shutting_down",
+			"error":  "server is shutting down: websocket upgrade rejected",
+		})
+		return nil, errWSShuttingDown
 	}
-	return upgrader.Upgrade(c.Writer, c.Request, nil)
+
+	protocols := c.Request.Header.Get("Sec-WebSocket-Protocol")
+	conn, err := func() (*websocket.Conn, error) {
+		if protocols != "" {
+			parts := strings.Split(protocols, ",")
+			subprotocols := make([]string, 0, len(parts))
+			for _, p := range parts {
+				if t := strings.TrimSpace(p); t != "" {
+					subprotocols = append(subprotocols, t)
+				}
+			}
+			cu := websocket.Upgrader{
+				CheckOrigin:  func(r *http.Request) bool { return true },
+				Subprotocols: subprotocols,
+			}
+			return cu.Upgrade(c.Writer, c.Request, nil)
+		}
+		return upgrader.Upgrade(c.Writer, c.Request, nil)
+	}()
+	if err != nil {
+		return nil, err
+	}
+	// Соединение может появиться после начала остановки (upgrade успел
+	// выполниться до closeAll). Тогда регистрация отклоняется, и соединение
+	// немедленно закрывается с close-кадром.
+	if w.Draining() || !w.registerWSConnection(c, conn) {
+		w.closeWSWithAway(conn)
+		return nil, errWSShuttingDown
+	}
+	return conn, nil
+}
+
+// closeWSWithAway отправляет close-кадр CloseGoingAway и закрывает соединение.
+func (w *Web) closeWSWithAway(conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	msg := websocket.FormatCloseMessage(websocket.CloseGoingAway, "server is shutting down")
+	if err := conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second)); err != nil {
+		logger.Debug("ws: не удалось отправить close-кадр: %v", err)
+	}
+	_ = conn.Close()
 }
 
 // ─── Конструктор ─────────────────────────────────────────────────────────────
@@ -223,7 +269,7 @@ func New(
 	if err != nil {
 		logger.Warn("Не удалось получить конфигурацию tg.bot: %v", err)
 	}
-	return &Web{
+	w := &Web{
 		ctx:            ctx,
 		cancel:         cancel,
 		Gin:            gin.Default(),
@@ -242,63 +288,144 @@ func New(
 		storage:        storage,
 		evt:            evt,
 		carpinteroName: configs["tg.bot"],
-		limiters: make(map[uint64]*struct {
-			l    *rate.Limiter
-			seen time.Time
-		}),
+	}
+	w.initRuntime()
+	return w
+}
+
+// initRuntime лениво создаёт компоненты жизненного цикла, если они ещё не
+// заданы. New вызывает метод сразу; нулевое значение Web (в тестах) получает
+// работоспособные limiterStore/wsRegistry при первом обращении.
+func (w *Web) initRuntime() {
+	w.initOnce.Do(func() {
+		if w.limiters == nil {
+			w.limiters = newLimiterStore(rate.Limit(config.RateLimit), config.RateBurst, limiterTTL)
+		}
+		if w.wsRegistry == nil {
+			w.wsRegistry = newWSRegistry()
+		}
+		if w.httpCtx == nil {
+			w.httpCtx, w.httpCancel = context.WithCancel(context.Background())
+		}
+	})
+}
+
+// requestContextMiddleware привязывает контекст каждого HTTP-запроса к
+// базовому контексту сервера. Когда процесс завершает grace period,
+// httpCtx отменяется и хендлеры, ожидающие c.Request.Context().Done(),
+// получают сигнал завершения.
+func (w *Web) requestContextMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		w.initRuntime()
+		ctx, cancel := context.WithCancel(w.httpCtx)
+		defer cancel()
+		// Также отменяем при разрыве клиентского соединения.
+		stop := context.AfterFunc(c.Request.Context(), cancel)
+		defer stop()
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
 	}
 }
 
 // ─── Lifecycle ────────────────────────────────────────────────────────────────
+//
+// Close выполняет graceful shutdown для остановки процесса:
+//   - переводит Web в draining (readyz -> 503, healthz -> 200);
+//   - просит HTTP-сервер перестать принимать новые соединения и даёт
+//     запросам в полёте завершиться в течение grace period;
+//   - по истечении grace period принудительно закрывает оставшиеся
+//     соединения и WebSocket, затем полностью очищает limiter-хранилище.
+//
+// Возвращает ошибку только при неожиданном сбое (не ErrServerClosed).
 func (w *Web) Close() error {
-	w.cancel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	w.BeginShutdown("server is shutting down")
+
+	grace := shutdownGracePeriod()
+
 	srv := w.srv
 	if srv == nil {
 		srv = &http.Server{Addr: ":8080", Handler: w.Gin}
 	}
-	if err := srv.Shutdown(ctx); err != nil {
+
+	// 0. Give readiness probes a brief window to observe the draining state
+	//    (/readyz -> 503) before the listener is closed, so an orchestrator
+	//    that still routes requests here can see the stop in progress.
+	if window := shutdownDrainWindow(grace); window > 0 {
+		time.Sleep(window)
+	}
+
+	// 1. Stop accepting new traffic; let in-flight requests finish within
+	//    the grace period.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), grace)
+	err := srv.Shutdown(shutdownCtx)
+	cancelShutdown()
+	graceExpired := errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !graceExpired {
 		logger.Error("Ошибка при завершении HTTP сервера: %v", err)
+	}
+
+	// 2. Grace period over: forcibly terminate anything still running.
+	//    Cancel the per-request context so handlers blocked on
+	//    c.Request.Context().Done() observe shutdown and return.
+	if w.httpCancel != nil {
+		w.httpCancel()
+	}
+	// http.Server.Shutdown leaves connections open while their handlers run;
+	// Close() cuts the connections off so no response can outlive the grace
+	// period.
+	if err := srv.Close(); err != nil && !isShutdownErr(err) {
+		logger.Debug("web: ошибка принудительного закрытия HTTP сервера: %v", err)
+	}
+
+	// 3. Release every remaining WebSocket and wipe limiter state so it
+	//    cannot leak into a restarted process.
+	w.ShutdownGrace()
+	if w.cancel != nil {
+		w.cancel()
+	}
+
+	if err != nil && !graceExpired {
 		return err
 	}
 	logger.Debug("web модуль успешно завершён")
 	return nil
 }
+
+// CleanupLimiter запускает фоновую очистку limiter-хранилища. Вызывается
+// один раз при старте процесса.
 func (w *Web) CleanupLimiter() {
-	ticker := time.NewTicker(10 * time.Minute)
+	w.initRuntime()
+	ticker := time.NewTicker(limiterSweepInterval)
 	defer ticker.Stop()
+	// Для нулевого значения Web (тесты) ctx == nil: используем done-канал,
+	// который никогда не закрывается.
+	var done <-chan struct{}
+	if w.ctx != nil {
+		done = w.ctx.Done()
+	}
 	for {
 		select {
 		case <-ticker.C:
-			w.limiterMu.Lock()
-			now := time.Now()
-			for id, c := range w.limiters {
-				if now.Sub(c.seen) > time.Hour {
-					delete(w.limiters, id)
-				}
+			if n := w.limiters.sweep(); n > 0 {
+				logger.Debug("limiter: очищено записей: %d", n)
 			}
-			w.limiterMu.Unlock()
-		case <-w.ctx.Done():
+		case <-done:
 			return
 		}
 	}
 }
+
+// Allow проверяет лимит запросов для respId. Отказ не расходует токены.
 func (w *Web) Allow(respId uint64) bool {
-	w.limiterMu.Lock()
-	defer w.limiterMu.Unlock()
-	c, ok := w.limiters[respId]
-	if !ok {
-		c = &struct {
-			l    *rate.Limiter
-			seen time.Time
-		}{
-			l: rate.NewLimiter(rate.Limit(config.RateLimit), config.RateBurst),
-		}
-		w.limiters[respId] = c
-	}
-	c.seen = time.Now()
-	return c.l.Allow()
+	w.initRuntime()
+	return w.limiters.allow(respId)
+}
+
+// ReleaseLimiter освобождает limiter-состояние конкретного respId
+// (например, при завершении WS-соединения).
+func (w *Web) ReleaseLimiter(respId uint64) {
+	w.initRuntime()
+	w.limiters.release(respId)
 }
 
 // ─── Регистрация маршрутов ─────────────────────────────────────────────────────
@@ -312,6 +439,11 @@ func (w *Web) Handler() error {
 	setupSwagger(w.Gin)
 
 	// ── Глобальные middleware ─────────────────────────────────────────────────
+	// Контекст запроса, отменяемый при завершении grace period.
+	w.Gin.Use(w.requestContextMiddleware())
+	// Отказ в приёме нового трафика после начала остановки. Health/metrics
+	// исключены внутри middleware, поэтому пробы отвечают весь grace period.
+	w.Gin.Use(w.drainingMiddleware())
 	w.Gin.Use(metrics.PrometheusMiddleware())
 	w.Gin.Use(TracingMiddleware())
 	w.Gin.GET("/metrics", metrics.Handler())

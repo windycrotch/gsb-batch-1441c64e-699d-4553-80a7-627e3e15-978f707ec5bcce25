@@ -147,7 +147,7 @@ func (w *Web) ServiceAddTgAk(c *gin.Context) {
 	}
 
 	// Проксируем WebSocket на внешний сервис
-	proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/telegram/auth?uid=%d", config.LeadServiceWS, userId), userId)
+	w.proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/telegram/auth?uid=%d", config.LeadServiceWS, userId), userId)
 }
 
 // ServiceAddWaAk godoc
@@ -163,7 +163,7 @@ func (w *Web) ServiceAddWaAk(c *gin.Context) {
 	}
 
 	// Проксируем WebSocket на внешний сервис
-	proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/whatsapp/auth?uid=%d", config.LeadServiceWS, userId), userId)
+	w.proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/whatsapp/auth?uid=%d", config.LeadServiceWS, userId), userId)
 }
 
 // ServiceEventWSS godoc
@@ -179,21 +179,17 @@ func (w *Web) ServiceEventWSS(c *gin.Context) {
 	}
 
 	// Проксируем WebSocket на внешний сервис
-	proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/events?uid=%d", config.LeadServiceWS, userId), userId)
+	w.proxyWebSocket(c, fmt.Sprintf("%s/lead/ws/events?uid=%d", config.LeadServiceWS, userId), userId)
 }
 
-func proxyWebSocket(c *gin.Context, targetURL string, userId uint64) {
+func (w *Web) proxyWebSocket(c *gin.Context, targetURL string, userId uint64) {
 	// Устанавливаем WebSocket с клиентом
-	clientConn, err := upgradeWebSocket(c)
+	clientConn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("Ошибка установки WebSocket с клиентом: %v", err, userId)
 		return
 	}
-	defer func() {
-		if err := clientConn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения клиента: %v", err, userId)
-		}
-	}()
+	defer w.releaseWS(clientConn)
 
 	// Подключаемся к целевому WebSocket серверу
 	targetConn, _, err := websocket.DefaultDialer.Dial(targetURL, nil)
@@ -314,16 +310,12 @@ func (w *Web) ServiceStartWSS(c *gin.Context) {
 	}
 
 	// Устанавливаем WebSocket с клиентом
-	clientConn, err := upgradeWebSocket(c)
+	clientConn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("'ServiceStartWSS' Ошибка установки WebSocket: %v", err, userId)
 		return
 	}
-	defer func() {
-		if err := clientConn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения клиента в ServiceStartWSS: %v", err, userId)
-		}
-	}()
+	defer w.releaseWS(clientConn)
 
 	// Подключаемся к удалённому сервису
 	targetURL := fmt.Sprintf("%s/lead/ws/start?uid=%d", config.LeadServiceWS, userId)

@@ -52,16 +52,12 @@ func (w *Web) UserData(c *gin.Context) {
 // @Security BearerAuth
 // @Router /ws/delete-all [get]
 func (w *Web) DeleteAllUserDataWSSHandler(c *gin.Context) {
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения в DeleteAllUserDataWSSHandler: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	uid, ok := c.Get("userId")
 	if !ok {

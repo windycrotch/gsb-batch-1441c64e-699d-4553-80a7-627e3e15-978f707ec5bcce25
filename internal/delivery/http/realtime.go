@@ -45,13 +45,13 @@ func (w *Web) testRealtimeHandler(c *gin.Context) {
 	}
 
 	// Upgrade HTTP ’ WebSocket (с поддержкой subprotocols для передачи токена)
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("testRealtimeHandler: Ошибка при upgrade WS respId=%d: %v", respId, err, userId)
 		return
 	}
 	defer func() {
-		_ = conn.Close()
+		w.releaseWS(conn)
 		w.api.StopRealtimeSession(userId, respId)
 		logger.Debug("testRealtimeHandler: соединение закрыто respId=%d", respId, userId)
 	}()

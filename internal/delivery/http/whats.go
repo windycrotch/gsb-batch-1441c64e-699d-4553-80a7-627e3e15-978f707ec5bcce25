@@ -23,16 +23,12 @@ func (w *Web) WaAuthWebSocket(c *gin.Context) {
 	}
 
 	// Апгрейдим входящее соединение до WebSocket
-	clientConn, err := upgradeWebSocket(c)
+	clientConn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upgrade connection"})
 		return
 	}
-	defer func() {
-		if err := clientConn.Close(); err != nil {
-			// Ошибка закрытия клиентского WebSocket соединения (не логируем, т.к. это нормально при отключении клиента)
-		}
-	}()
+	defer w.releaseWS(clientConn)
 
 	// Формируем URL внешнего сервиса с параметром uid
 	targetURL := fmt.Sprintf("ws://whatsbot:8080/whats/ws?uid=%v", userID)
@@ -97,16 +93,12 @@ func (w *Web) WaGetContactsWS(c *gin.Context) {
 	}
 
 	// Апгрейдим входящее соединение до WebSocket
-	clientConn, err := upgradeWebSocket(c)
+	clientConn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upgrade connection"})
 		return
 	}
-	defer func() {
-		if err := clientConn.Close(); err != nil {
-			// Ошибка закрытия клиентского WebSocket соединения (не логируем, т.к. это нормально при отключении клиента)
-		}
-	}()
+	defer w.releaseWS(clientConn)
 
 	// Формируем URL внешнего сервиса с параметром uid
 	targetURL := fmt.Sprintf("ws://whatsbot:8080/whats/contacts/ws?uid=%v", userID)

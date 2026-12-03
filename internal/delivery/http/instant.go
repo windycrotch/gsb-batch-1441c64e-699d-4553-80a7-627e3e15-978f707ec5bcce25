@@ -19,16 +19,12 @@ func (w *Web) Instant(c *gin.Context) {
 	}
 
 	// Апгрейд соединения до WebSocket
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения в InstantNotificationHandler: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	// Канал для завершения работы
 	done := make(chan struct{})

@@ -84,6 +84,21 @@ func (a *App) Run() {
 
 		logger.Info("App: получен сигнал завершения, начинаю shutdown")
 
+		// 1. Сразу переводим HTTP-слой в draining: /readyz -> 503,
+		// /healthz -> 200, новые WS-upgrade отклоняются, активные WS
+		// получают close-кадр. Оркестратор перестаёт слать новый трафик.
+		a.web.BeginShutdown("server is shutting down")
+
+		// 2. Останавливаем приём новых HTTP-соединений и ждём, пока
+		// запросы в полёте завершатся в пределах grace period. Остальные
+		// модули намеренно ещё работают: иначе запросы в полёте не смогли
+		// бы доработать. По истечении grace period web.Close принудительно
+		// закрывает оставшиеся соединения и очищает limiter-состояние.
+		if err := a.web.Close(); err != nil {
+			logger.Error("App: ошибка при закрытии web: %v", err)
+		}
+
+		// 3. Только теперь останавливаем остальные модули.
 		a.cron.Shutdown()
 		a.api.Shutdown()
 		a.mcp.Shutdown()
@@ -96,10 +111,6 @@ func (a *App) Run() {
 			}
 		}
 		bus.Add(func(ch chan<- com.LogMsg) { a.end.Shutdown(ch) })
-
-		if err := a.web.Close(); err != nil {
-			logger.Error("App: ошибка при закрытии web: %v", err)
-		}
 		if a.router != nil {
 			if err := a.router.Close(); err != nil {
 				logger.Warn("App: ошибка закрытия shard router: %v", err)

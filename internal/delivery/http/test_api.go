@@ -302,16 +302,12 @@ func (w *Web) testWebSocketHandler(c *gin.Context) {
 	}
 
 	// Upgrade HTTP to WebSocket
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("Ошибка апгрейда до WebSocket: %v", err)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения в TestEventHandler: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	logger.Debug("WebSocket соединение установлено, respId=%d", respId, userId)
 

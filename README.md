@@ -114,6 +114,14 @@ docker compose --env-file ../configs/.env -f dev.yml up -d
 
 Configuration lives in `configs/` (`.env` + `secrets/`), build files in `build/` (Dockerfile, compose files, Makefile). Use `build/prod.yml` for production. Secrets are mounted from `configs/secrets/` and must not be committed.
 
+## Graceful shutdown and readiness
+
+On SIGTERM/SIGINT the service stops accepting new traffic and drains in-flight work:
+
+- `/readyz` returns `503` immediately (the process is not accepting new traffic) while `/healthz` keeps returning `200` (the process is alive) for the whole shutdown. During draining, new non-probe HTTP requests receive `503`, and new WebSocket upgrades are rejected with `503`.
+- In-flight requests finish within a grace period (default `10s`, override with `SHUTDOWN_GRACE`). After it expires, remaining requests are terminated and all WebSocket connections are closed with a `CloseGoingAway` frame.
+- Per-`respId` rate limiter state is released on shutdown, so a restarted process starts every `respId` with a full token bucket instead of inherited consumption. Rate-limited requests (`429`) do not consume tokens, so later legal requests still pass at the configured rate.
+
 ## Monitoring
 
 `build/air-vm.yml` starts VictoriaMetrics, which collects orchestrator, related-service, container (cAdvisor via `build/air-mon.yml`) and MinIO metrics every 30 seconds. `build/air-vlogs.yml` stores logs, `build/air-vector.yml` collects Docker container logs through docker.sock and ships them to VictoriaLogs. Visualization is provided by Perses (`build/air-perses.yml`, UI at `/perses/`, dashboards provisioned from `monitoring/perses`). All containers use the `json-file` logging driver with rotation limited to one 10 MB file.

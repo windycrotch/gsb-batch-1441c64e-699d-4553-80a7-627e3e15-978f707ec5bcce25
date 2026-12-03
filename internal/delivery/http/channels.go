@@ -376,16 +376,12 @@ func (w *Web) RestartChannels(c *gin.Context) {
 		return
 	}
 
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer func() {
-		if err = conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	w.RestartActiveServicesWSS(conn, userId)
 }

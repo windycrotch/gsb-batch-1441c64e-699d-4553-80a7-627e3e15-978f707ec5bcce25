@@ -1237,16 +1237,12 @@ func (w *Web) UpdateModel(c *gin.Context) {
 // @Security BearerAuth
 // @Router /ws/delete-model [get]
 func (w *Web) DeleteModelWSSHandler(c *gin.Context) {
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("Ошибка закрытия WebSocket соединения в DeleteModelWSSHandler: %v", err)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	// Получаем provider из контекста (установлен в middleware)
 	prov, ok := c.Get("provider")

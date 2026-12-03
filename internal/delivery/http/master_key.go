@@ -31,16 +31,12 @@ func (w *Web) CreateMasterKeyWSS(c *gin.Context) {
 		return
 	}
 
-	conn, err := upgradeWebSocket(c)
+	conn, err := w.upgradeWebSocket(c)
 	if err != nil {
 		logger.Error("'CreateMasterKeyWSS' WebSocket upgrade error: %v", err, userId)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			logger.Error("'CreateMasterKeyWSS' error closing WebSocket: %v", err, userId)
-		}
-	}()
+	defer w.releaseWS(conn)
 
 	// Получаем параметры из query (для WebSocket GET запроса)
 	respIdStr := c.Query("respId")

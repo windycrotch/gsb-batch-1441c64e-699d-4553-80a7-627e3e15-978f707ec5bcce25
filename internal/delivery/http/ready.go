@@ -21,13 +21,26 @@ func (w *Web) AddReadinessCheck(fn func(context.Context) error) {
 	w.readyMu.Unlock()
 }
 
-// Healthz reports process liveness.
+// Healthz reports process liveness. It answers 200 for the whole process
+// lifetime, including the shutdown grace period: the process is alive even
+// though it no longer accepts new traffic.
 func (w *Web) Healthz(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// Readyz reports dependency readiness: primary DB and registered checks.
+// Readyz reports readiness to accept new traffic: the process must be
+// running (not draining) and dependencies (primary DB + registered checks)
+// must be healthy. Draining is checked first so that a stop signal makes
+// /readyz report 503 immediately, regardless of dependency state.
 func (w *Web) Readyz(c *gin.Context) {
+	if w.Draining() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"status": "shutting_down",
+			"reason": "server is shutting down and not accepting new traffic",
+		})
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
