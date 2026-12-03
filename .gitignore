@@ -1,0 +1,9 @@
+/backups/
+/bunker
+/site/
+*.test
+venv/
+bunker.yaml
+docsForReference/
+.env
+playground/
