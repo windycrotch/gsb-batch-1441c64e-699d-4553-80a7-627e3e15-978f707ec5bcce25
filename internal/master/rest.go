@@ -173,6 +173,21 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 				m.SendSSEEvent("update", instance)
 			}
 		} else {
+			// Serialize configuration updates against deletion of the same id.
+			// If a delete already completed or is in flight, report 404 rather
+			// than storing updates onto a removed/marked instance (which could
+			// resurrect it in the registry or state file).
+			lock := m.deleteLockFor(id)
+			lock.Lock()
+			defer lock.Unlock()
+
+			current, exists := m.FindInstance(id)
+			if !exists || current.deleted {
+				HTTPError(w, "Instance not found", http.StatusNotFound)
+				return
+			}
+			instance = current
+
 			if reqData.Alias != "" && instance.Alias != reqData.Alias {
 				if len(reqData.Alias) > MaxValueLen {
 					HTTPError(w, fmt.Sprintf("Instance alias exceeds maximum length %d", MaxValueLen), http.StatusBadRequest)
@@ -322,6 +337,19 @@ func (m *Master) HandlePutInstance(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 
+	// Serialize the URL replacement/restart against deletion of this id so a
+	// concurrent delete cannot be undone by the Store/Start below.
+	lock := m.deleteLockFor(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	current, exists := m.FindInstance(id)
+	if !exists || current.deleted {
+		HTTPError(w, "Instance not found", http.StatusNotFound)
+		return
+	}
+	instance = current
+
 	if instance.Status != "stopped" {
 		m.StopInstance(instance)
 		time.Sleep(BaseDuration)
@@ -347,26 +375,35 @@ func (m *Master) HandlePutInstance(w http.ResponseWriter, r *http.Request, id st
 
 // HandleDeleteInstance removes an instance from the master, stops it if running, and notifies subscribers.
 //
-// Forbidden for the API key instance (403 Forbidden). Marks the instance as deleted,
-// stops it if running (this suppresses further log events), removes it from the registry,
-// and persists the new state. Responds with 204 No Content. An SSE "delete" event is sent
-// to notify subscribers of the removal.
+// This is a thin HTTP adapter over the shared DeleteInstance semantic, which is
+// also used by POST /instances/batch-delete and the MCP delete_instance tool, so
+// all deletion paths behave identically: the instance is marked deleted first
+// (periodic restart/cleanup skip it), its process is gracefully stopped within
+// GracefulTimeout and force-killed on timeout, the registry entry is removed only
+// after the process is reaped, and the state file is persisted before the response.
+//
+// Forbidden for the API key instance (403 Forbidden). A successful deletion
+// responds with 204 No Content; an id that vanished concurrently responds 404.
+// The request is tracked by deleteWG so SIGTERM shutdown waits for it to
+// converge before persisting and closing the HTTP server. An SSE "delete" event
+// is sent to notify subscribers of the removal.
 func (m *Master) HandleDeleteInstance(w http.ResponseWriter, id string, instance *Instance) {
 	if id == APIKeyID {
 		HTTPError(w, "Forbidden: API Key", http.StatusForbidden)
 		return
 	}
 
-	instance.deleted = true
-	m.Instances.Store(id, instance)
+	m.deleteWG.Add(1)
+	defer m.deleteWG.Done()
 
-	if instance.Status != "stopped" {
-		m.StopInstance(instance)
+	switch m.DeleteInstance(id) {
+	case DeleteResultDeleted:
+		w.WriteHeader(http.StatusNoContent)
+	case DeleteResultForbidden:
+		HTTPError(w, "Forbidden: API Key", http.StatusForbidden)
+	case DeleteResultNotFound:
+		HTTPError(w, "Instance not found", http.StatusNotFound)
 	}
-	m.Instances.Delete(id)
-	go m.SaveState()
-	w.WriteHeader(http.StatusNoContent)
-	m.SendSSEEvent("delete", instance)
 }
 
 // HandleInfo handles REST API requests for retrieving and updating master information and alias.

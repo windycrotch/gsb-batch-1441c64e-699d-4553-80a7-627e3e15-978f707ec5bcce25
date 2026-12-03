@@ -3,7 +3,6 @@
 package master
 
 import (
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NodePassProject/nodepass/internal/common"
@@ -29,25 +29,30 @@ import (
 // to backup state, clean up duplicates, and restart failed instances.
 type Master struct {
 	common.Common
-	MID           string              // unique master instance identifier
-	Alias         string              // human-readable name
-	Prefix        string              // URL prefix for all API routes
-	Version       string              // build version string
-	Hostname      string              // public hostname used in generated configs
-	LogLevel      string              // current log level ("debug", "info", etc.)
-	CrtPath       string              // path to TLS certificate for mTLS
-	KeyPath       string              // path to TLS private key for mTLS
-	Instances     sync.Map            // id → *Instance for all managed tunnels
-	Server        *http.Server        // HTTP/HTTPS API server
-	MTLSConfig    *tls.Config         // mTLS config for the management interface
-	MasterURL     *url.URL            // URL advertised to clients for self-registration
-	StatePath     string              // filesystem path for persistent state file
-	StateMu       sync.Mutex          // guards state file I/O
-	Subscribers   sync.Map            // SSE subscribers: id → http.ResponseWriter
-	NotifyChannel chan *InstanceEvent // inbound instance status events
-	TCPingSem     chan struct{}       // semaphore limiting concurrent TCPing operations
-	StartTime     time.Time           // when this Master instance started
-	PeriodicDone  chan struct{}       // closed when background periodic tasks finish
+	MID           string                 // unique master instance identifier
+	Alias         string                 // human-readable name
+	Prefix        string                 // URL prefix for all API routes
+	Version       string                 // build version string
+	Hostname      string                 // public hostname used in generated configs
+	LogLevel      string                 // current log level ("debug", "info", etc.)
+	CrtPath       string                 // path to TLS certificate for mTLS
+	KeyPath       string                 // path to TLS private key for mTLS
+	Instances     sync.Map               // id → *Instance for all managed tunnels
+	Server        *http.Server           // HTTP/HTTPS API server
+	MTLSConfig    *tls.Config            // mTLS config for the management interface
+	MasterURL     *url.URL               // URL advertised to clients for self-registration
+	StatePath     string                 // filesystem path for persistent state file
+	StateMu       sync.Mutex             // guards state file I/O
+	Subscribers   sync.Map               // SSE subscribers: id → http.ResponseWriter
+	NotifyChannel chan *InstanceEvent    // inbound instance status events
+	TCPingSem     chan struct{}          // semaphore limiting concurrent TCPing operations
+	StartTime     time.Time              // when this Master instance started
+	PeriodicDone  chan struct{}          // closed to signal periodic tasks to stop
+	periodicWG    sync.WaitGroup         // tracks the running periodic maintenance loop
+	deleteMu      sync.Mutex             // guards deleteLocks
+	deleteLocks   map[string]*sync.Mutex // per-instance deletion/control locks keyed by ID
+	deleteWG      sync.WaitGroup         // tracks in-flight delete requests (single and batch)
+	shuttingDown  atomic.Bool            // set once when graceful shutdown begins
 }
 
 // Instance represents a single managed tunnel (client or server). It is
@@ -62,9 +67,11 @@ type Master struct {
 // Config is a complete URL with all parameters filled in from master defaults and instance
 // settings, sent to clients for configuration. Runtime fields are re-initialized on load:
 //   - cmd: The child process handle
-//   - stopped: Channel signaling instance shutdown
-//   - deleted: Flag indicating the instance is marked for removal
-//   - cancelFunc: Function to cancel the process context
+//   - stopped: Channel signaling instance shutdown (closed once when a stop begins)
+//   - exitCh: Closed once the child process has been reaped by its cmd.Wait waiter
+//   - stopMu: Serializes concurrent stop attempts for this instance
+//   - deleted: Flag indicating the instance is marked for removal; periodic tasks and
+//     starts must skip any instance carrying this flag
 //   - lastCheckPoint: Timestamp of last CHECK_POINT event (for heartbeat detection)
 type Instance struct {
 	ID             string `json:"id"`
@@ -94,8 +101,9 @@ type Instance struct {
 	udpTXReset     uint64
 	cmd            *exec.Cmd
 	stopped        chan struct{}
+	exitCh         chan struct{}
+	stopMu         sync.Mutex
 	deleted        bool
-	cancelFunc     context.CancelFunc
 	lastCheckPoint time.Time
 }
 

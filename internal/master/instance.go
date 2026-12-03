@@ -3,15 +3,13 @@
 package master
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/NodePassProject/nodepass/internal/common"
@@ -39,21 +37,34 @@ func (m *Master) FindInstance(id string) (*Instance, bool) {
 // StartInstance starts a nodepass instance as a subprocess, capturing its output and
 // managing its lifecycle. It validates the instance state and initializes metric tracking.
 //
-// Checks that the instance is in "stopped" status before starting. Saves the current
-// traffic counters as base values for delta calculations. Forks a child process running
-// the nodepass binary with the instance URL as the argument. The child's stdout and
+// Checks that the instance is in "stopped" status before starting and refuses to
+// start any instance marked deleted (a deleted instance must never be relaunched by
+// a stale restart path). Saves the current traffic counters as base values for delta
+// calculations. Forks a child process running the nodepass binary with the instance URL
+// as the argument; the child is placed in a platform-appropriate process group so the
+// shared stop path can deliver a graceful termination signal. The child's stdout and
 // stderr are attached to an InstanceLogWriter that parses metrics and forwards logs.
-// A context.WithCancel is used to allow graceful termination. On startup success, the
-// instance status is set to "running" and MonitorInstance is started in a goroutine.
-// On failure, the status is set to "error". The instance is stored back in the registry
-// and an SSE update event is sent to all subscribers.
+// On startup success, the instance status is set to "running", an exit channel is
+// created, and MonitorInstance is started in a goroutine. On failure, the status is
+// set to "error". The instance is stored back in the registry and an SSE update event
+// is sent to all subscribers.
 //
 // Parameters:
-//   - instance: The instance to start (must be in stopped status)
+//   - instance: The instance to start (must be in stopped status and not deleted)
 func (m *Master) StartInstance(instance *Instance) {
+	// During shutdown no new child processes may be spawned: anything started
+	// after the final registry save would be orphaned.
+	if m.shuttingDown.Load() {
+		return
+	}
+
+	if instance == nil || instance.deleted {
+		return
+	}
+
 	if value, exists := m.Instances.Load(instance.ID); exists {
 		instance = value.(*Instance)
-		if instance.Status != "stopped" {
+		if instance.deleted || instance.Status != "stopped" {
 			return
 		}
 	}
@@ -72,9 +83,12 @@ func (m *Master) StartInstance(instance *Instance) {
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, execPath, instance.URL)
-	instance.cancelFunc = cancel
+	// A plain exec.Cmd (not CommandContext) is used deliberately: cancelling a
+	// CommandContext would trigger its default Cancel (Process.Kill) immediately,
+	// defeating the graceful-signal window. Termination is driven explicitly by
+	// StopInstance with signal -> GracefulTimeout -> Kill.
+	cmd := exec.Command(execPath, instance.URL)
+	configureChildProcess(cmd)
 
 	writer := NewInstanceLogWriter(instance.ID, instance, os.Stdout, m)
 	cmd.Stdout, cmd.Stderr = writer, writer
@@ -90,12 +104,15 @@ func (m *Master) StartInstance(instance *Instance) {
 		instance.Status = "error"
 		m.Instances.Store(instance.ID, instance)
 		m.SendSSEEvent("update", instance)
-		cancel()
 		return
 	}
 
 	instance.cmd = cmd
 	instance.Status = "running"
+	// Fresh per-generation signaling channels. Monitor captures them locally
+	// so its select loop never reads the Instance fields that Stop replaces.
+	instance.stopped = make(chan struct{})
+	instance.exitCh = make(chan struct{})
 	go m.MonitorInstance(instance, cmd)
 
 	m.Instances.Store(instance.ID, instance)
@@ -104,21 +121,35 @@ func (m *Master) StartInstance(instance *Instance) {
 }
 
 // MonitorInstance continuously monitors an instance process and updates its status.
-// It listens for process exit, context cancellation, and periodic checkpoints to detect unresponsive states.
+// It owns the single cmd.Wait call for the child and closes the instance's exitCh
+// once the process has been reaped (unblocking StopInstance). It listens for process
+// exit, the stop signal, and periodic checkpoints to detect unresponsive states.
 //
 // Waits for the process to exit via cmd.Wait(). If the process exits normally or with
-// error, the instance status is updated (to "stopped" on success or "error" on failure).
-// If the instance.stopped channel is closed (by StopInstance), this function returns.
-// Periodically checks if a CHECK_POINT event has been received; if not within 3 times
-// the report interval, marks the instance as "error" (indicating unresponsiveness).
-// Status changes are persisted via SendSSEEvent to notify subscribers.
+// error, the instance status is updated (to "stopped" on success or "error" on
+// failure) unless the instance has been marked deleted (the delete path owns the
+// registry removal). If the instance.stopped channel is closed (by StopInstance),
+// this function returns; the cmd.Wait waiter still closes exitCh when the child
+// actually exits. Periodically checks if a CHECK_POINT event has been received; if
+// not within 3 times the report interval, marks the instance as "error"
+// (indicating unresponsiveness), unless it is being deleted.
 //
 // Parameters:
 //   - instance: The instance to monitor
 //   - cmd: The exec.Cmd for the child process
 func (m *Master) MonitorInstance(instance *Instance, cmd *exec.Cmd) {
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	exitCh := instance.exitCh
+	go func() {
+		err := cmd.Wait()
+		done <- err
+		if exitCh != nil {
+			close(exitCh)
+		}
+	}()
+
+	checkpointTicker := time.NewTicker(common.ReportInterval)
+	defer checkpointTicker.Stop()
 
 	for {
 		select {
@@ -127,7 +158,7 @@ func (m *Master) MonitorInstance(instance *Instance, cmd *exec.Cmd) {
 		case err := <-done:
 			if value, exists := m.Instances.Load(instance.ID); exists {
 				instance = value.(*Instance)
-				if instance.Status == "running" {
+				if !instance.deleted && instance.Status == "running" {
 					if err != nil {
 						m.Logger.Error("MonitorInstance: instance error: %v [%v]", err, instance.ID)
 						instance.Status = "error"
@@ -139,77 +170,105 @@ func (m *Master) MonitorInstance(instance *Instance, cmd *exec.Cmd) {
 				}
 			}
 			return
-		case <-time.After(common.ReportInterval):
+		case <-checkpointTicker.C:
 			if !instance.lastCheckPoint.IsZero() && time.Since(instance.lastCheckPoint) > 3*common.ReportInterval {
-				instance.Status = "error"
-				m.Instances.Store(instance.ID, instance)
-				m.SendSSEEvent("update", instance)
+				if !instance.deleted {
+					instance.Status = "error"
+					m.Instances.Store(instance.ID, instance)
+					m.SendSSEEvent("update", instance)
+				}
 			}
 		}
 	}
 }
 
-// StopInstance gracefully stops an instance process with force kill timeout.
-// It checks the instance status, sends termination signals, waits for process exit,
-// and updates the instance status accordingly.
+// StopInstance gracefully stops an instance process with a force-kill timeout.
+// It is the single stop semantic used by manual actions, periodic restart/cleanup,
+// deletion (single and batch), and master shutdown.
 //
-// If already stopped, returns immediately. Closes the instance.stopped channel to signal
-// MonitorInstance to return. Sends SIGTERM (or SIGINT on Windows) to the process and
-// cancels the context to initiate graceful shutdown. Waits for the process to exit
-// within GracefulTimeout (5s); if timeout expires, sends SIGKILL. Resets all metric
-// counters (ping, pool, TCP/UDP connection counts) to 0. A new stopped channel is
-// allocated for potential future restarts. The instance state is persisted and an
-// SSE update event is sent to subscribers.
+// The call is serialized per instance via stopMu and is idempotent: concurrent
+// callers wait for the first stop to converge and then return immediately once the
+// status is "stopped". It closes the instance.stopped channel to signal
+// MonitorInstance to leave its select loop, delivers the platform graceful signal
+// (SIGTERM on Unix; CTRL_BREAK to the child's process group on Windows), and waits
+// for the process to be reaped via exitCh. If the process has not exited within
+// GracefulTimeout (5s), it sends Kill (SIGKILL/TerminateProcess) and waits for the
+// reap. Only after the process is fully stopped does it reset runtime channels and
+// metrics, store the instance, persist state, and emit an SSE update.
+//
+// If the instance is already stopped or has no live process handle, it updates the
+// registry state and returns.
 //
 // Parameters:
 //   - instance: The instance to stop
 func (m *Master) StopInstance(instance *Instance) {
+	// Always operate on the canonical pointer stored in the registry.
+	if current, ok := m.FindInstance(instance.ID); ok {
+		instance = current
+	}
+
+	instance.stopMu.Lock()
+	defer instance.stopMu.Unlock()
+
 	if instance.Status == "stopped" {
 		return
 	}
 
+	if instance.stopped == nil {
+		instance.stopped = make(chan struct{})
+	}
+
 	if instance.cmd == nil || instance.cmd.Process == nil {
 		instance.Status = "stopped"
+		instance.stopped = make(chan struct{})
+		instance.exitCh = nil
 		m.Instances.Store(instance.ID, instance)
 		m.SendSSEEvent("update", instance)
 		return
 	}
 
+	// Signal the monitor loop that shutdown is underway. Closing the channel is
+	// idempotent-guarded so a delayed second Stop cannot close an already closed
+	// channel (the stopMu serialization and the stopped status check cover the
+	// common case; this select is the defensive guard).
 	select {
 	case <-instance.stopped:
 	default:
 		close(instance.stopped)
 	}
 
-	process := instance.cmd.Process
-	if runtime.GOOS == "windows" {
-		process.Signal(os.Interrupt)
-	} else {
-		process.Signal(syscall.SIGTERM)
+	exitCh := instance.exitCh
+
+	if err := sendGracefulSignal(instance.cmd); err != nil {
+		m.Logger.Warn("StopInstance: graceful signal delivery failed: %v [%v]", err, instance.ID)
 	}
 
-	if instance.cancelFunc != nil {
-		instance.cancelFunc()
+	if exitCh == nil {
+		// Fallback for instances started before exitCh existed: wait directly on
+		// the process handle. The normal path always provides exitCh.
+		fallbackDone := make(chan struct{})
+		go func() {
+			instance.cmd.Process.Wait()
+			close(fallbackDone)
+		}()
+		exitCh = fallbackDone
 	}
-
-	done := make(chan struct{})
-	go func() {
-		process.Wait()
-		close(done)
-	}()
 
 	select {
-	case <-done:
-		m.Logger.Info("Instance stopped [%v]", instance.ID)
+	case <-exitCh:
+		m.Logger.Info("Instance stopped gracefully [%v]", instance.ID)
 	case <-time.After(GracefulTimeout):
-		process.Kill()
-		<-done
-		m.Logger.Warn("Instance force killed [%v]", instance.ID)
+		if err := instance.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			m.Logger.Error("StopInstance: force kill failed: %v [%v]", err, instance.ID)
+		}
+		<-exitCh
+		m.Logger.Warn("Instance force killed after %v [%v]", GracefulTimeout, instance.ID)
 	}
 
 	instance.Status = "stopped"
 	instance.stopped = make(chan struct{})
-	instance.cancelFunc = nil
+	instance.exitCh = nil
+	instance.cmd = nil
 	instance.Ping = 0
 	instance.Pool = 0
 	instance.TCPS = 0
@@ -221,14 +280,48 @@ func (m *Master) StopInstance(instance *Instance) {
 	m.SendSSEEvent("update", instance)
 }
 
+// RestartInstance stops an instance and starts it again after BaseDuration. It is
+// the shared restart semantic used by the periodic self-healing task and the manual
+// "restart" action. The per-id deletion lock is held across the whole
+// stop-sleep-start sequence so a concurrent delete either waits for the restart
+// to finish or (if the delete marked the instance first) causes the restart to
+// skip the vanished/deleted instance.
+//
+// Parameters:
+//   - instance: The instance to restart
+func (m *Master) RestartInstance(instance *Instance) {
+	if instance == nil || instance.ID == APIKeyID {
+		return
+	}
+
+	lock := m.deleteLockFor(instance.ID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	current, ok := m.FindInstance(instance.ID)
+	if !ok || current.deleted {
+		return
+	}
+	instance = current
+
+	m.StopInstance(instance)
+	time.Sleep(BaseDuration)
+
+	current, ok = m.FindInstance(instance.ID)
+	if !ok || current.deleted {
+		return
+	}
+	m.StartInstance(current)
+}
+
 // ProcessInstanceAction executes the specified action (start/stop/restart) on an instance.
 // It validates the instance state and calls the corresponding method to perform the action.
 //
 // Routes actions to the appropriate handler methods in a non-blocking manner (using
 // goroutines for stop/start/restart operations). Validates that the instance can
 // perform the action (e.g., only starts if stopped, only stops if not stopped).
-// The restart action is asynchronous: stops the instance, waits BaseDuration,
-// then starts it again.
+// The restart action uses the shared RestartInstance semantic, which holds the
+// per-id deletion lock so a concurrent delete cannot race the stop/restart.
 //
 // Parameters:
 //   - instance: The instance to control
@@ -244,11 +337,7 @@ func (m *Master) ProcessInstanceAction(instance *Instance, action string) {
 			go m.StopInstance(instance)
 		}
 	case "restart":
-		go func() {
-			m.StopInstance(instance)
-			time.Sleep(BaseDuration)
-			m.StartInstance(instance)
-		}()
+		go m.RestartInstance(instance)
 	}
 }
 

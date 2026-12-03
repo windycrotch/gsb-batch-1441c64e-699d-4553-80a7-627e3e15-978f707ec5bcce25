@@ -40,6 +40,7 @@ nodepass "master://0.0.0.0:9090/admin?log=info&tls=1"
 | `/instances/{id}`  | PATCH  | Update/control instance  |
 | `/instances/{id}`  | PUT    | Update instance URL      |
 | `/instances/{id}`  | DELETE | Delete instance          |
+| `/instances/batch-delete` | POST | Batch delete instances (up to 100 ids) |
 | `/events`          | GET    | SSE real-time event stream |
 | `/info`            | GET    | Get master service info  |
 | `/info`            | POST   | Update master alias      |
@@ -1473,13 +1474,51 @@ await fetch(`${API_URL}/instances/abc123`, {
 - **Description**: Delete instance
 - **Authentication**: Requires API Key
 - **Response**: 204 No Content
-- **Restrictions**: API Key instance (ID `********`) cannot be deleted
+- **Restrictions**: API Key instance (ID `********`) cannot be deleted (403 Forbidden); unknown id returns 404
+- **Semantics**: The instance is marked deleted first so the periodic backup/cleanup/restart tasks skip it. A running child process is stopped gracefully (SIGTERM / CTRL_BREAK) within `GracefulTimeout` (5s) and force-killed afterwards; the registry entry and the GOB state file are updated only after the process is reaped.
 - **Example**:
 ```javascript
 await fetch(`${API_URL}/instances/abc123`, {
   method: 'DELETE',
   headers: { 'X-API-Key': apiKey }
 });
+```
+
+#### POST /instances/batch-delete
+- **Description**: Delete a batch of instances in one request. Uses the exact same deletion semantics as `DELETE /instances/{id}` (shared core), so single and batch paths cannot diverge.
+- **Authentication**: Requires API Key (`X-API-Key` header)
+- **Request body**: `{ "ids": ["id1", "id2", ...] }`
+- **Limits**: `ids` must be a non-empty array with at most **100** entries. An empty list, a malformed body, or more than 100 ids returns **400 Bad Request** with an explanatory `{"error": "..."}` and **no instance is deleted**.
+- **Duplicates**: Repeated ids inside the request are processed only once. The response still contains one result per requested id (in request order), so every input entry has a result.
+- **Response**: `200 OK` with a JSON array of per-id results:
+```json
+[
+  { "id": "a1b2c3d4", "status": "deleted" },
+  { "id": "e5f6g7h8", "status": "not_found" },
+  { "id": "********", "status": "forbidden" }
+]
+```
+  - `deleted`: the id existed, was not the API key, and its instance was stopped, removed from the registry, and persisted.
+  - `not_found`: no instance with that id is registered.
+  - `forbidden`: the id is the protected API-key record (`********`); it is never deleted.
+- **Concurrency & shutdown guarantees**: Deletion is serialized per id against the periodic restart/cleanup tasks and concurrent deletes. A deleted instance cannot be relaunched by the periodic error-restart task, and after the call returns the state file no longer contains the deleted entries. On SIGTERM/SIGINT the master waits for an in-flight batch-delete to converge (all stops/removals/persists) before the final state save and HTTP shutdown; successfully deleted instances do not reappear after restart, while instances whose deletion never started remain in their persisted recoverable state.
+- **Example**:
+```javascript
+const res = await fetch(`${API_URL}/instances/batch-delete`, {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-API-Key': apiKey
+  },
+  body: JSON.stringify({ ids: ['a1b2c3d4', 'e5f6g7h8', '********', 'missing'] })
+});
+const results = await res.json();
+// [
+//   { id: 'a1b2c3d4', status: 'deleted' },
+//   { id: 'e5f6g7h8', status: 'deleted' },
+//   { id: '********', status: 'forbidden' },
+//   { id: 'missing',  status: 'not_found' }
+// ]
 ```
 
 ### Other Endpoints

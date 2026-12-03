@@ -125,6 +125,20 @@ func (m *Master) GenerateOpenAPISpec() string {
 		}
 	  }
 	},
+	"/instances/batch-delete": {
+	  "post": {
+		"summary": "Batch delete instances",
+		"description": "Deletes up to 100 instance ids in one request. Duplicate ids are processed once. Returns one result per requested id with status deleted, not_found, or forbidden (the API key id is always forbidden). Empty or oversized id lists return 400 and delete nothing.",
+		"security": [{"ApiKeyAuth": []}],
+		"requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BatchDeleteRequest"}}}},
+		"responses": {
+		  "200": {"description": "Per-id deletion results", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/BatchDeleteResult"}}}}},
+		  "400": {"description": "Empty ids list or more than 100 ids"},
+		  "401": {"description": "Unauthorized"},
+		  "405": {"description": "Method not allowed"}
+		}
+	  }
+	},
 	"/events": {
 	  "get": {
 		"summary": "Subscribe to instance events",
@@ -249,6 +263,18 @@ func (m *Master) GenerateOpenAPISpec() string {
 		"type": "object",
 		"required": ["url"],
 		"properties": {"url": {"type": "string", "description": "New command string(scheme://host:port/host:port)"}}
+	  },
+	  "BatchDeleteRequest": {
+		"type": "object",
+		"required": ["ids"],
+		"properties": {"ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string"}, "description": "Instance ids to delete; duplicates are processed once"}}
+	  },
+	  "BatchDeleteResult": {
+		"type": "object",
+		"properties": {
+		  "id": {"type": "string", "description": "Requested instance id"},
+		  "status": {"type": "string", "enum": ["deleted", "not_found", "forbidden"], "description": "Per-id deletion outcome"}
+		}
 	  },
 	  "Meta": {
 		"type": "object",

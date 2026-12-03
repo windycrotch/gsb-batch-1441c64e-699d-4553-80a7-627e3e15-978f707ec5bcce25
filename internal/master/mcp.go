@@ -1155,26 +1155,22 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			m.WriteMCPError(w, req.ID, -32602, "Invalid params", "id is required")
 			return
 		}
-		if id == APIKeyID {
+
+		// Track the request so SIGTERM shutdown waits for an in-flight MCP
+		// deletion to converge, exactly like the REST delete paths.
+		m.deleteWG.Add(1)
+		defer m.deleteWG.Done()
+
+		// Shared deletion semantic: forbidden API key, not-found, mark-deleted,
+		// graceful stop with force-kill, registry removal, synchronous persist.
+		switch m.DeleteInstance(id) {
+		case DeleteResultForbidden:
 			m.WriteMCPError(w, req.ID, -32602, "Invalid params", "forbidden: API Key")
 			return
-		}
-
-		instance, ok := m.FindInstance(id)
-		if !ok {
+		case DeleteResultNotFound:
 			m.WriteMCPError(w, req.ID, -32602, "Invalid params", "instance not found")
 			return
 		}
-
-		instance.deleted = true
-		m.Instances.Store(id, instance)
-
-		if instance.Status != "stopped" {
-			m.StopInstance(instance)
-		}
-		m.Instances.Delete(id)
-		go m.SaveState()
-		m.SendSSEEvent("delete", instance)
 
 		m.WriteMCPResponse(w, req.ID, map[string]any{
 			"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("Deleted instance %s", id)}},

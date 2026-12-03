@@ -239,6 +239,13 @@ func (m *Master) SendSSEEvent(eventType string, instance *Instance, logs ...stri
 		event.Logs = logs[0]
 	}
 
+	// The notify channel is closed during shutdown while other goroutines
+	// (process monitors, log writers, in-flight HTTP handlers) may still emit
+	// events. A send on a closed channel would panic; recover and drop.
+	defer func() {
+		_ = recover()
+	}()
+
 	select {
 	case m.NotifyChannel <- event:
 	default:

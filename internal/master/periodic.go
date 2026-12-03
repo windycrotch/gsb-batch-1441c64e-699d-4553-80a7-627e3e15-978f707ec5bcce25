@@ -17,9 +17,14 @@ import (
 //   - PerformPeriodicCleanup: Removes duplicate instances, keeping the one in "running" status
 //   - PerformPeriodicRestart: Restarts instances that are in "error" status
 //
-// Returns when the PeriodicDone channel is closed (signaling master shutdown).
+// The loop is tracked by Master.periodicWG so graceful shutdown can wait for an
+// in-flight tick to finish before stopping instances and persisting state. It
+// returns when the PeriodicDone channel is closed (signaling master shutdown).
 // This function should be started as a goroutine during master initialization.
 func (m *Master) StartPeriodicTasks() {
+	m.periodicWG.Add(1)
+	defer m.periodicWG.Done()
+
 	ticker := time.NewTicker(common.ReloadInterval)
 	defer ticker.Stop()
 
@@ -63,9 +68,17 @@ func (m *Master) PerformPeriodicBackup() {
 func (m *Master) PerformPeriodicCleanup() {
 	idInstances := make(map[string][]*Instance)
 	m.Instances.Range(func(key, value any) bool {
-		if id := key.(string); id != APIKeyID {
-			idInstances[id] = append(idInstances[id], value.(*Instance))
+		id := key.(string)
+		if id == APIKeyID {
+			return true
 		}
+		instance := value.(*Instance)
+		// Instances marked for deletion are owned by the delete path, which
+		// stops and removes them. Cleanup must never touch or re-store them.
+		if instance.deleted {
+			return true
+		}
+		idInstances[id] = append(idInstances[id], instance)
 		return true
 	})
 
@@ -85,21 +98,23 @@ func (m *Master) PerformPeriodicCleanup() {
 			if i == keepIdx {
 				continue
 			}
-			inst.deleted = true
-			if inst.Status != "stopped" {
-				m.StopInstance(inst)
-			}
-			m.Instances.Delete(inst.ID)
+			// Route duplicate removal through the shared deletion core so the
+			// same stop/remove/persist semantics apply. DeleteInstance also
+			// takes the per-id lock and re-checks the registry.
+			m.DeleteInstance(inst.ID)
 		}
 	}
 }
 
 // PerformPeriodicRestart automatically restarts instances that have encountered errors during operation.
 //
-// Scans the instance registry for instances in "error" status (not deleted). For each
-// errored instance, stops it gracefully, waits BaseDuration (100ms), and restarts it.
-// This self-healing mechanism helps instances recover from transient failures without
-// manual intervention. Runs periodically as part of the maintenance loop.
+// Scans the instance registry for instances in "error" status that are not marked
+// deleted. Each candidate is restarted through the shared RestartInstance helper,
+// which holds the per-id deletion lock across stop/wait/start and re-checks the
+// deleted flag and registry after the stop: an instance deleted concurrently is
+// skipped and can never be pulled back up by this task. This self-healing
+// mechanism helps instances recover from transient failures without manual
+// intervention. Runs periodically as part of the maintenance loop.
 func (m *Master) PerformPeriodicRestart() {
 	var errorInstances []*Instance
 	m.Instances.Range(func(key, value any) bool {
@@ -113,8 +128,6 @@ func (m *Master) PerformPeriodicRestart() {
 	})
 
 	for _, instance := range errorInstances {
-		m.StopInstance(instance)
-		time.Sleep(BaseDuration)
-		m.StartInstance(instance)
+		m.RestartInstance(instance)
 	}
 }

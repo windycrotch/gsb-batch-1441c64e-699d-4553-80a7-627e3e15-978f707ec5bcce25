@@ -138,6 +138,7 @@ func NewMaster(parsedURL *url.URL, tlsCode string, tlsConfig *tls.Config, logger
 		TCPingSem:     make(chan struct{}, PingSemLimit),
 		StartTime:     time.Now(),
 		PeriodicDone:  make(chan struct{}),
+		deleteLocks:   make(map[string]*sync.Mutex),
 	}
 	master.TLSCode = tlsCode
 	master.TunnelTCPAddr = host
@@ -190,11 +191,12 @@ func (m *Master) Run() {
 	mux := http.NewServeMux()
 
 	protectedEndpoints := map[string]http.HandlerFunc{
-		fmt.Sprintf("%s/instances", m.Prefix):  m.HandleInstances,
-		fmt.Sprintf("%s/instances/", m.Prefix): m.HandleInstanceDetail,
-		fmt.Sprintf("%s/events", m.Prefix):     m.HandleSSE,
-		fmt.Sprintf("%s/info", m.Prefix):       m.HandleInfo,
-		fmt.Sprintf("%s/tcping", m.Prefix):     m.HandleTCPing,
+		fmt.Sprintf("%s/instances", m.Prefix):              m.HandleInstances,
+		fmt.Sprintf("%s/instances/batch-delete", m.Prefix): m.HandleBatchDeleteInstances,
+		fmt.Sprintf("%s/instances/", m.Prefix):             m.HandleInstanceDetail,
+		fmt.Sprintf("%s/events", m.Prefix):                 m.HandleSSE,
+		fmt.Sprintf("%s/info", m.Prefix):                   m.HandleInfo,
+		fmt.Sprintf("%s/tcping", m.Prefix):                 m.HandleTCPing,
 
 		strings.TrimSuffix(m.Prefix, "/"+OpenAPIVersion) + "/" + NextMCPVersion: m.HandleMCP,
 	}
@@ -274,33 +276,79 @@ func (m *Master) Run() {
 	<-ctx.Done()
 	stop()
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), common.ShutdownTimeout)
-	defer cancel()
-	if err := m.MasterShutdown(shutdownCtx); err != nil {
+	// MasterShutdown waits for in-flight deletes to converge (intentionally
+	// unbounded; each stop is bounded by GracefulTimeout) and then applies its
+	// own ShutdownTimeout budget to the final teardown phase.
+	if err := m.MasterShutdown(context.Background()); err != nil {
 		m.Logger.Error("Master shutdown error: %v", err)
 	} else {
 		m.Logger.Info("Master shutdown complete")
 	}
 }
 
-// MasterShutdown tears down all master resources: closes SSE connections,
+// MasterShutdown tears down all master resources: stops periodic maintenance,
+// waits for in-flight delete requests to converge, closes SSE connections,
 // stops all child-process instances, closes the notify channel, persists
-// state, and shuts down the HTTP server — all bounded by ctx.
+// state, and shuts down the HTTP server — all bounded by ctx for the final
+// teardown phase.
 //
-// Performs an ordered shutdown: first notifies all SSE subscribers, then
-// gracefully stops each running instance in parallel using StopInstance.
-// The notify channel is closed to stop the event dispatcher. The instance
-// registry is persisted to disk (GOB format) for crash recovery. Finally,
-// the HTTP server is shut down with the given context deadline. Any errors
-// during persistence or server shutdown are logged but do not prevent
+// Ordered shutdown:
+//  1. Set the shuttingDown flag so late start paths refuse to spawn children.
+//  2. Signal the periodic loop to stop and wait for any in-flight tick.
+//  3. Wait for in-flight delete requests (single DELETE, batch-delete, MCP
+//     delete) to fully converge. This wait is NOT bounded by ctx: a batch of
+//     deletes must finish stopping processes, removing registry entries, and
+//     persisting before the final state save, otherwise SIGTERM mid-batch could
+//     leave deleted entries on disk or orphaned processes. Each individual
+//     stop is itself bounded by GracefulTimeout.
+//  4. Notify all SSE subscribers, then gracefully stop each remaining running
+//     instance in parallel using the shared StopInstance.
+//  5. Close the notify channel and persist the registry to disk (GOB). At this
+//     point every successfully deleted id is absent from the registry, so it
+//     cannot be resurrected on restart; ids whose deletion never started remain
+//     in their recoverable persisted state.
+//  6. Shut down the HTTP server with the given context deadline.
+//
+// Errors during persistence or server shutdown are logged but do not prevent
 // continuation of the shutdown sequence.
 //
 // Parameters:
-//   - ctx: Context with timeout controlling the maximum shutdown duration
+//   - ctx: Parent context for the final teardown phase. A fresh
+//     common.ShutdownTimeout deadline is derived from it after the unbounded
+//     delete-convergence wait completes (Run passes context.Background()).
 //
-// Returns an error from the underlying CommonShutdown if the shutdown fails.
+// Returns an error from the underlying CommonShutdown if the final teardown
+// exceeds the deadline.
 func (m *Master) MasterShutdown(ctx context.Context) error {
-	return m.CommonShutdown(ctx, func() {
+	m.shuttingDown.Store(true)
+
+	// Stop periodic maintenance before anything else so it cannot start new
+	// restart/cleanup work during teardown. Closing the channel is the stop
+	// signal; periodicWG waits for a tick already running to finish.
+	select {
+	case <-m.PeriodicDone:
+	default:
+		close(m.PeriodicDone)
+	}
+
+	// Wait for in-flight deletions to converge (see method doc). This is the
+	// guarantee that a SIGTERM arriving during a batch-delete does not strand
+	// half-deleted state or live child processes.
+	m.Logger.Info("Master shutdown: waiting for in-flight deletions to converge")
+	m.deleteWG.Wait()
+
+	// Let the periodic loop exit any tick it was running. Its restart work is
+	// serialized with deletes through per-id locks and refuses deleted ids.
+	m.periodicWG.Wait()
+
+	// The convergence waits above are intentionally unbounded (each individual
+	// stop is bounded by GracefulTimeout). The caller's ctx may carry a deadline
+	// that already expired during that wait, so apply a fresh ShutdownTimeout
+	// budget derived from it for the bounded final teardown phase.
+	teardownCtx, cancel := context.WithTimeout(ctx, common.ShutdownTimeout)
+	defer cancel()
+
+	return m.CommonShutdown(teardownCtx, func() {
 		m.ShutdownSSEConnections()
 
 		var wg sync.WaitGroup
@@ -317,8 +365,6 @@ func (m *Master) MasterShutdown(ctx context.Context) error {
 		})
 
 		wg.Wait()
-
-		close(m.PeriodicDone)
 
 		close(m.NotifyChannel)
 
