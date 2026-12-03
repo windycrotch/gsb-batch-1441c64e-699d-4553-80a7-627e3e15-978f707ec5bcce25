@@ -310,7 +310,23 @@ func (s *S3Store) readManifest(ctx context.Context, server, snapshot string) (*M
 	return ParseManifest(data, "s3://"+s.bucket+"/"+s.key(server, snapshot, ManifestName))
 }
 
-// Delete removes every object of one snapshot.
+// RemoveFile removes one object inside a snapshot, used for the writing
+// marker. A missing object is not an error.
+func (s *S3Store) RemoveFile(ctx context.Context, server, snapshot, file string) error {
+	if err := checkNames(server, snapshot); err != nil {
+		return err
+	}
+	err := s.client.RemoveObject(ctx, s.bucket, s.key(server, snapshot, file), minio.RemoveObjectOptions{})
+	if err != nil && !isNoSuchUpload(err) {
+		return fmt.Errorf("remove s3://%s/%s: %w", s.bucket, s.key(server, snapshot, file), err)
+	}
+	return nil
+}
+
+// Delete removes every object of one snapshot, then abandons any multipart
+// upload still open under its prefix. A cancelled or crashed upload leaves
+// only parts in the bucket, which a normal object listing does not show, so
+// aborting them is what makes cleanup actually leave nothing behind.
 func (s *S3Store) Delete(ctx context.Context, server, snapshot string) error {
 	if err := checkNames(server, snapshot); err != nil {
 		return err
@@ -325,5 +341,47 @@ func (s *S3Store) Delete(ctx context.Context, server, snapshot string) error {
 			first = fmt.Errorf("delete s3://%s/%s: %w", s.bucket, rerr.ObjectName, rerr.Err)
 		}
 	}
+	if err := s.abortIncompleteUploads(ctx, prefix); err != nil && first == nil {
+		first = err
+	}
 	return first
+}
+
+// abortIncompleteUploads aborts every multipart upload whose key is under
+// prefix. Upload IDs are listed directly (rather than one key at a time) so
+// each key is aborted once even if it has several stalled uploads. A bucket
+// that has never had a multipart upload answers NoSuchUpload, which simply
+// means there is nothing to abort.
+func (s *S3Store) abortIncompleteUploads(ctx context.Context, prefix string) error {
+	var first error
+	seen := map[string]bool{}
+	for info := range s.client.ListIncompleteUploads(ctx, s.bucket, prefix, true) {
+		if info.Err != nil {
+			if isNoSuchUpload(info.Err) {
+				continue
+			}
+			if first == nil {
+				first = fmt.Errorf("list incomplete uploads %s: %w", prefix, info.Err)
+			}
+			continue
+		}
+		if seen[info.Key] {
+			continue
+		}
+		seen[info.Key] = true
+		if err := s.client.RemoveIncompleteUpload(ctx, s.bucket, info.Key); err != nil && !isNoSuchUpload(err) && first == nil {
+			first = fmt.Errorf("abort incomplete upload s3://%s/%s: %w", s.bucket, info.Key, err)
+		}
+	}
+	return first
+}
+
+// isNoSuchUpload reports whether an S3 error means the upload (or the bucket's
+// upload list) does not exist, i.e. there is nothing to abort.
+func isNoSuchUpload(err error) bool {
+	switch code := minio.ToErrorResponse(err).Code; code {
+	case "NoSuchUpload", "NoSuchKey", "NotFound", "NoSuchBucket":
+		return true
+	}
+	return false
 }

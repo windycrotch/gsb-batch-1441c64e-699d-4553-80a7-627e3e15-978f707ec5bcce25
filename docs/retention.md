@@ -73,7 +73,15 @@ always keeps your last 7 good days.
 - **The newest snapshot is always kept**, whatever the policy says.
 - **Only complete snapshots take part.** Folders shown as `no manifest` or
   `bad manifest` in `bunker backup list` are listed as `skip` and never
-  deleted. Look at them and remove them by hand if they are junk.
+  deleted. Look at them and remove them by hand if they are junk. (A folder
+  with no manifest that is more than a day old is the exception: no run takes
+  a day, so it is treated as a run that never finished and deleted.)
+- **Never a snapshot that is still being written.** While a run is writing a
+  snapshot, a marker inside the snapshot folder keeps retention away from it,
+  even though its local `manifest.json` may already exist during the copy to
+  S3. The row is shown as `skip` (`in use`). This holds when retention runs in
+  a separate process, for example `backup run --all && retention apply --yes`
+  in one cron line.
 - **Only configured servers.** Folders in storage that are not a server in
   `bunker.yaml` are never touched.
 - Dates are in UTC, the same as snapshot names.
@@ -98,7 +106,9 @@ Next: bunker retention apply my-vps --yes
 ```
 
 `WHY` names every rule that keeps a snapshot. With `--yes`, the action column
-shows `deleted` instead of `delete`.
+shows `deleted` instead of `delete`. A snapshot that cannot be deleted on one
+store is shown as `FAILED` and does not stop the other servers from being
+pruned; the command exits non-zero after the table.
 
 Retention is not run automatically after a backup. To prune on a schedule, run
 it from the same cron job or timer, after the backup:

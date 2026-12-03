@@ -120,8 +120,24 @@ func runRetention(cmd *cobra.Command, args []string, yes bool) error {
 		// with no complete copy anywhere is left for a human to look at.
 		var keep, del int
 		var rows []retentionRow
-		// remove marks row for deletion, and deletes s with --yes.
+		// inFlight reports whether a backup run - this process or any other -
+		// is still writing s. Such a snapshot must never be pruned.
+		inFlight := func(s string) bool {
+			return backup.SnapshotInFlight(ctx, stores, name, s)
+		}
+		// inUseRow is the row for a snapshot retention refuses to touch.
+		inUseRow := func(s snapRow) retentionRow {
+			return retentionRow{id: s.id, size: "-", action: "skip", why: "in use: a backup run is writing it"}
+		}
+		// remove marks row for deletion, and deletes s with --yes. A snapshot
+		// that started being written after listMerged is skipped rather than
+		// deleted. A failed delete counts as a failure but never stops the
+		// rest: other snapshots and other servers are still processed.
 		remove := func(row *retentionRow, s snapRow) {
+			if inFlight(s.id) {
+				*row = inUseRow(s)
+				return
+			}
 			del++
 			toDelete++
 			freed += s.size()
@@ -142,6 +158,13 @@ func runRetention(cmd *cobra.Command, args []string, yes bool) error {
 		now := time.Now()
 		for _, s := range snaps {
 			if s.complete() {
+				// A run is still writing this snapshot (or its S3 copy). It is
+				// shown but never a pruning candidate, even though its local
+				// manifest already exists during the upload.
+				if inFlight(s.id) {
+					rows = append(rows, inUseRow(s))
+					continue
+				}
 				byID[s.id] = s
 				items = append(items, retention.Item{ID: s.id, Time: s.created})
 				continue

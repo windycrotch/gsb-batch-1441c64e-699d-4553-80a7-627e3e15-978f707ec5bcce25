@@ -155,3 +155,34 @@ func TestRunManyCancelledBeforeStart(t *testing.T) {
 		}
 	}
 }
+
+// RunMany must report a busy server as a failure and still attempt the
+// others; servers not busy keep their parallel behaviour.
+func TestRunManyBusyServerFailsWithoutStoppingOthers(t *testing.T) {
+	fs := startFakeServer(t, func(cmd string) ([]byte, int) { return []byte("TAR"), 0 })
+	names := []string{"web", "db"}
+	cfgPath, _ := writeMultiConfig(t, fs, names, nil, 2)
+	cfg := loadTestConfig(t, cfgPath)
+
+	// Hold the in-flight slot for web, as if another run were writing it.
+	stores := &backup.Stores{Local: &backup.LocalStore{Dir: cfg.Storage.Dir}}
+	lease, err := backup.Acquire(stores, "web", "2026-10-17T09-00-00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	results := backup.RunMany(context.Background(), &backup.Runner{Cfg: cfg}, names, cfg.Concurrency, nil)
+	for _, res := range results {
+		switch res.Server {
+		case "web":
+			if !backup.IsServerBusy(res.Err) {
+				t.Fatalf("web: err = %v, want BusyError", res.Err)
+			}
+		case "db":
+			if res.Err != nil {
+				t.Fatalf("db: %v, want success despite web being busy", res.Err)
+			}
+		}
+	}
+}

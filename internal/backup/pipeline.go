@@ -78,10 +78,54 @@ func (r *Runner) stores() (*Stores, error) {
 
 // Run pulls a full snapshot from one server into local storage. It only ever
 // executes the allowlisted commands on the remote side and reads their stdout.
+//
+// A run first claims the server's in-flight slot. If another run of the same
+// server into the same storage is still going, it fails with a BusyError
+// before connecting or writing anything. The slot is released when Run
+// returns, whatever the outcome, so the next run can start.
 func (r *Runner) Run(ctx context.Context, serverName string) (*Result, error) {
 	spec := r.Cfg.Servers[serverName]
-	r.emit(Event{Server: serverName, Kind: Connecting})
 
+	stores, err := r.stores()
+	if err != nil {
+		return nil, err
+	}
+	store := stores.Primary()
+
+	// Claim before connecting: a second run must fail on the server, not
+	// after both have opened the same snapshot directory. The ID is bumped
+	// past anything already stored so a run that starts in the same second
+	// as the previous one cannot overwrite a complete snapshot.
+	snapshot, err := nextFreeSnapshotID(ctx, stores, serverName, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	// Acquire fails with a BusyError naming the in-flight snapshot if this
+	// process already has a run for the server.
+	held, err := Acquire(stores, serverName, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+	// A run from another process has no lease here; its writing marker is
+	// what makes this server busy for us.
+	if other, busy := ServerInFlight(ctx, stores, serverName); busy {
+		return nil, &BusyError{Server: serverName, Snapshot: other}
+	}
+
+	// Any failure, including cancellation, removes the snapshot from every
+	// store: a partial copy must never look like a backup. The writing
+	// marker is dropped first so no process keeps treating the snapshot as
+	// in flight.
+	failCleanup := func(snapshot string) error {
+		clearWriting(ctx, stores, serverName, snapshot)
+		return CleanupSnapshot(ctx, stores, serverName, snapshot)
+	}
+	// Mark before connecting, so another process sees this server as busy
+	// from the moment this run claims it; the marker is removed again if the
+	// connection fails before any artifact is written.
+	markWriting(ctx, store, serverName, snapshot)
+	r.emit(Event{Server: serverName, Kind: Connecting})
 	client, err := sshx.Connect(ctx, sshx.Config{
 		Host:       spec.Host,
 		Port:       spec.SSH.Port,
@@ -92,26 +136,21 @@ func (r *Runner) Run(ctx context.Context, serverName string) (*Result, error) {
 		KeepAlive:  spec.SSH.KeepAliveInterval,
 	})
 	if err != nil {
+		failCleanup(snapshot)
 		return nil, err
 	}
 	defer client.Close()
 
 	recipient, err := ResolveRecipient(r.Cfg.Encryption)
 	if err != nil {
+		failCleanup(snapshot)
 		return nil, err
 	}
 
-	stores, err := r.stores()
+	man, err := takeSnapshot(ctx, sshExecutor{client}, store, serverName, buildArtifacts(spec), recipient, r.emit, snapshot, failCleanup)
 	if err != nil {
 		return nil, err
 	}
-	store := stores.Primary()
-
-	man, err := TakeSnapshot(ctx, sshExecutor{client}, store, serverName, buildArtifacts(spec), recipient, r.emit)
-	if err != nil {
-		return nil, err
-	}
-	snapshot := man.Snapshot
 
 	res := &Result{Server: serverName, Snapshot: snapshot, Artifacts: man.Artifacts}
 	if stores.Local != nil {
@@ -125,7 +164,18 @@ func (r *Runner) Run(ctx context.Context, serverName string) (*Result, error) {
 		res.UploadErr = CopySnapshot(ctx, stores.Local, stores.Remote, info, serverName, func(i, n int) {
 			r.emit(Event{Server: serverName, Kind: Uploading, Index: i, Total: n})
 		})
+		// A cancelled run is not a backup: drop the local copy too. A plain
+		// upload failure keeps the complete local snapshot (UploadErr).
+		if err := ctx.Err(); err != nil {
+			failCleanup(snapshot)
+			return nil, err
+		}
+	} else if err := ctx.Err(); err != nil {
+		failCleanup(snapshot)
+		return nil, err
 	}
+	// Only now is the snapshot complete everywhere: release it for retention.
+	clearWriting(ctx, stores, serverName, snapshot)
 	return res, nil
 }
 
@@ -135,17 +185,53 @@ func (r *Runner) Run(ctx context.Context, serverName string) (*Result, error) {
 // ctx being cancelled, the partial snapshot is deleted (best effort) and the
 // error returned. emit may be nil. Pull mode and the agent both use it.
 func TakeSnapshot(ctx context.Context, ex execx.Executor, store Store, server string, arts []Artifact, recipient *age.X25519Recipient, emit func(Event)) (*Manifest, error) {
+	// One store, but the same rules as a pull run: a second snapshot of the
+	// same server may not be written into the same place at the same time, and
+	// the ID is bumped past anything already stored so two runs in the same
+	// second cannot overwrite each other.
+	single := &Stores{Local: store}
+	snapshot, err := nextFreeSnapshotID(ctx, single, server, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	// Acquire fails with a BusyError if this process is already writing the
+	// server; a run from another process is caught by its writing marker.
+	lease, err := Acquire(single, server, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Release()
+
+	markWriting(ctx, store, server, snapshot)
+	man, err := takeSnapshot(ctx, ex, store, server, arts, recipient, emit, snapshot, func(snapshot string) error {
+		clearWriting(ctx, single, server, snapshot)
+		cleanup(ctx, store, server, snapshot)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The single store holds the whole snapshot now; it is safe to prune.
+	clearWriting(ctx, &Stores{Local: store}, server, snapshot)
+	return man, nil
+}
+
+// takeSnapshot is TakeSnapshot with a preallocated snapshot ID and an
+// explicit failure cleanup, so a pull run can clean both stores. cleanup must
+// be safe to call after ctx is cancelled and must not block indefinitely.
+func takeSnapshot(ctx context.Context, ex execx.Executor, store Store, server string, arts []Artifact, recipient *age.X25519Recipient, emit func(Event), snapshot string, cleanup func(snapshot string) error) (*Manifest, error) {
 	if emit == nil {
 		emit = func(Event) {}
 	}
-	if len(arts) == 0 {
-		return nil, fmt.Errorf("%s: nothing to back up", server)
-	}
 	now := time.Now().UTC()
-	snapshot := NewSnapshotID(now)
 	fail := func(err error) (*Manifest, error) {
-		cleanup(ctx, store, server, snapshot)
+		// Cleanup is best effort: the original failure is what the caller
+		// needs to see, not a secondary delete error.
+		_ = cleanup(snapshot)
 		return nil, err
+	}
+	if len(arts) == 0 {
+		return fail(fmt.Errorf("%s: nothing to back up", server))
 	}
 
 	man := &Manifest{
@@ -172,6 +258,47 @@ func TakeSnapshot(ctx context.Context, ex execx.Executor, store Store, server st
 		return fail(fmt.Errorf("write manifest: %w", err))
 	}
 	return man, nil
+}
+
+// nextFreeSnapshotID returns the current snapshot ID, advanced one second at
+// a time until it collides with nothing already stored for server in either
+// store. Without this, starting a second run in the same second as the first
+// would reuse that snapshot's directory and overwrite a complete backup.
+//
+// A store that cannot be listed is skipped: the run itself reports that
+// store's failure later (and the local snapshot is kept, as before), which is
+// better than refusing to start.
+func nextFreeSnapshotID(ctx context.Context, stores *Stores, server string, now time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	taken := map[string]bool{}
+	for _, st := range []Store{stores.Local, stores.Remote} {
+		if st == nil {
+			continue
+		}
+		ids, err := st.SnapshotIDs(ctx, server)
+		if err != nil {
+			continue
+		}
+		for _, id := range ids {
+			taken[id] = true
+		}
+	}
+	return probeSnapshotID(now, taken), nil
+}
+
+// probeSnapshotID walks forward from now until it finds an unused ID. A
+// snapshot ID has one-second resolution, so a collision is one second away.
+func probeSnapshotID(now time.Time, taken map[string]bool) string {
+	t := now.UTC().Truncate(time.Second)
+	for {
+		id := NewSnapshotID(t)
+		if !taken[id] {
+			return id
+		}
+		t = t.Add(time.Second)
+	}
 }
 
 // pull streams one artifact off the server: zstd-compress, age-encrypt, and

@@ -164,6 +164,19 @@ func (l *LocalStore) Delete(_ context.Context, server, snapshot string) error {
 	return nil
 }
 
+// RemoveFile removes one file inside a snapshot, used for the writing marker.
+// A missing file is not an error.
+func (l *LocalStore) RemoveFile(_ context.Context, server, snapshot, file string) error {
+	if err := checkNames(server, snapshot); err != nil {
+		return err
+	}
+	err := os.Remove(filepath.Join(SnapshotDir(l.Dir, server, snapshot), file))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // --- shared helpers --------------------------------------------------------
 
 // checkNames rejects a server or snapshot that is not a plain name, so a bad
@@ -183,13 +196,46 @@ func checkServer(server string) error {
 	return nil
 }
 
+// cleanupTimeout bounds every cleanup pass, per store, so a dead remote cannot
+// hang the exit of a cancelled run.
+const cleanupTimeout = 30 * time.Second
+
 // cleanup deletes a partial snapshot after a failure. It runs even when ctx
 // was cancelled (Ctrl-C is the usual reason we are cleaning up), with its own
 // short deadline so a dead remote cannot hang the exit.
 func cleanup(ctx context.Context, st Store, server, snapshot string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	if st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	st.Delete(ctx, server, snapshot)
+}
+
+// CleanupSnapshot deletes a partially written snapshot from every configured
+// store, so a cancelled or failed run leaves nothing behind that list or
+// verify could mistake for a complete backup. Each store is attempted even if
+// the other fails, and every Delete runs with its own deadline detached from
+// ctx: cleanup is exactly the case where ctx is already cancelled.
+func CleanupSnapshot(ctx context.Context, stores *Stores, server, snapshot string) error {
+	if stores == nil {
+		return errors.New("cleanup: no storage configured")
+	}
+	var errs []error
+	for _, st := range []Store{stores.Local, stores.Remote} {
+		if st == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		// Deliberately not deferring in a loop: each store gets a fresh
+		// deadline and the timer is released as soon as that store is done.
+		err := st.Delete(ctx, server, snapshot)
+		cancel()
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // CopySnapshot copies one complete snapshot between stores, artifacts first

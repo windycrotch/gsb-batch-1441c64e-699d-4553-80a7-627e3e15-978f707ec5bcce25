@@ -242,6 +242,10 @@ Notes:
   snapshots, so a half-written snapshot never looks complete. Servers that had
   not started yet show as `cancelled`.
 - Naming the same server twice backs it up once.
+- One server is never written by two runs at the same time. If a run of the
+  same server is already in progress, a second one fails with
+  `already being backed up` instead of writing into the same snapshot folder.
+  Different servers still run in parallel, up to `concurrency`.
 - `--all` cannot be combined with server names, and running with neither is an
   error.
 

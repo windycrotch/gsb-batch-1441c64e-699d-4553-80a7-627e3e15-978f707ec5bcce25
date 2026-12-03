@@ -197,6 +197,8 @@ func runSync(cmd *cobra.Command, args []string) error {
 				action = "s3 only"
 			case r.local.Status != backup.Complete:
 				action = "skip (local " + r.local.Status.String() + ")"
+			case backup.SnapshotInFlight(ctx, stores, name, r.id):
+				action = "skip (a backup run is still writing it)"
 			case r.remote != nil && r.remote.Status == backup.Complete:
 				action = "already in s3"
 			default:
