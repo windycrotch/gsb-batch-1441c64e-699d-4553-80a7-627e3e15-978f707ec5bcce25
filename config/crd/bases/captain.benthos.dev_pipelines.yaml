@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.15.0
+    controller-gen.kubebuilder.io/version: v0.17.0
   name: pipelines.captain.benthos.dev
 spec:
   group: captain.benthos.dev
@@ -106,7 +106,6 @@ spec:
                               description: |-
                                 Name of the referent.
                                 More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                                TODO: Add other useful fields. apiVersion, kind, uid?
                               type: string
                             optional:
                               description: Specify whether the ConfigMap or its key
@@ -168,7 +167,6 @@ spec:
                               description: |-
                                 Name of the referent.
                                 More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                                TODO: Add other useful fields. apiVersion, kind, uid?
                               type: string
                             optional:
                               description: Specify whether the Secret or its key must
@@ -206,7 +204,31 @@ spec:
                   the deployment.
                 format: int32
                 type: integer
+              message:
+                description: |-
+                  Message provides a human readable explanation of the current phase,
+                  especially when the phase is a failure.
+                type: string
+              observedReleaseHash:
+                description: |-
+                  ObservedReleaseHash is the release hash of the most recent Pipeline spec
+                  whose rollout completed successfully. It is used to detect configuration
+                  changes and to decide whether a new release has fully settled.
+                type: string
+              pendingReleaseHash:
+                description: |-
+                  PendingReleaseHash is the release hash of the configuration currently
+                  being rolled out. It identifies which release the ProgressingSince
+                  timestamp belongs to.
+                type: string
               phase:
+                type: string
+              progressingSince:
+                description: |-
+                  ProgressingSince is the time at which the current release or scaling
+                  change started. It bounds how long a rollout may stay incomplete before
+                  the Pipeline is reported as failed.
+                format: date-time
                 type: string
               ready:
                 type: boolean

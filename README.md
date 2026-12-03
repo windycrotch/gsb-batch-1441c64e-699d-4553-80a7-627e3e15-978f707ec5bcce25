@@ -59,3 +59,31 @@ kubectl get pipelines
 NAME                     READY   PHASE     REPLICAS   AVAILABLE   AGE
 pipeline-sample   true    Running   2          2           62s
 ```
+
+## Configuration changes
+
+Editing `spec.config` or `spec.configFiles` starts a new release. The `PHASE`
+column shows the change is in flight and returns to `Running` once the new
+version is fully available:
+
+```bash
+NAME              READY   PHASE      REPLICAS   AVAILABLE   AGE
+pipeline-sample   true    Updating   2          2           3m
+```
+
+If the new version cannot become ready within two minutes, the pipeline is
+reported as failed instead of showing `Updating` indefinitely, and `READY`
+becomes `false`:
+
+```bash
+NAME              READY   PHASE               REPLICAS   AVAILABLE   AGE
+pipeline-sample   false   Deployment failed   2          0           4m
+```
+
+`kubectl describe pipeline pipeline-sample` shows the failure reason in
+`status.message`. Rapid successive edits converge on the *last* submitted
+configuration — intermediate versions are never left running. Deleting the
+`Pipeline` also deletes the ConfigMap and Deployment it owns.
+
+See the [developer guide](./docs/developer-guide.md#release-semantics) for the
+full release semantics and how to reproduce the lifecycle locally with envtest.

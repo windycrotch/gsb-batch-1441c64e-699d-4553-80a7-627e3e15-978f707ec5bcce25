@@ -87,6 +87,68 @@ make run
 
 **NOTE:** You can also run this in one step by running: `make install run`
 
+### Running the tests locally (envtest)
+
+The controller tests run against a real kube-apiserver and etcd using
+[envtest](https://book.kubebuilder.io/reference/envtest.html); no cluster is
+required.
+
+```sh
+# Download the envtest binaries (once).
+make envtest
+./bin/setup-envtest use 1.27.1 --bin-dir ./bin -p path
+
+# Run the whole suite (unit tests + fake-client and envtest reconciliation tests).
+KUBEBUILDER_ASSETS="$(./bin/setup-envtest use 1.27.1 --bin-dir ./bin -p path)" go test ./...
+
+# Or use the helper script, which resolves the assets for you.
+hack/run-envtest-tests.sh
+```
+
+### Reproducing a release end to end
+
+`hack/release-demo` boots an envtest control plane, runs the real reconciler,
+and prints the observable READY/PHASE/AVAILABLE state through each scenario:
+initial provisioning, a successful configuration rollout, a failed rollout,
+several rapid changes, and deletion. It exits non-zero if any expectation
+(including "the final config wins") is not met.
+
+```sh
+KUBEBUILDER_ASSETS="$(./bin/setup-envtest use 1.27.1 --bin-dir ./bin -p path)" go run ./hack/release-demo
+# or
+make test-release-demo
+```
+
+### Release semantics
+
+The controller models a configuration change as a *release*:
+
+- Every spec field that affects the rendered workload (`config`, `configFiles`,
+  `image`, `imagePullSecret`, `env`) is hashed into a release hash. The hash is
+  stored as the `captain.benthos.dev/release-hash` annotation on the Deployment
+  pod template and on the ConfigMap. A changed hash produces a new pod template,
+  so Kubernetes performs exactly one rollout, and the newest spec always wins:
+  repeated reconciles never resurrect an intermediate release.
+- `status.observedReleaseHash` records the last release that rolled out
+  successfully; `status.pendingReleaseHash` and `status.progressingSince`
+  describe the release currently in flight.
+- While a new release rolls out, `PHASE` is `Updating` (or `Provisioning` for the
+  first deploy), `READY` stays `true` because the old release still serves, and
+  `AVAILABLE` reflects the Deployment's available replicas.
+- When the new release is fully available, `PHASE` returns to `Running` and
+  `observedReleaseHash` advances.
+- If the new release is not fully available within `RolloutTimeout` (2 minutes
+  by default) or the Deployment reports `ProgressDeadlineExceeded`, `PHASE`
+  becomes `Deployment failed` and `READY` becomes `false`; `status.message`
+  explains what was missing. A release that later becomes healthy clears the
+  failure automatically.
+- Status is written through the `status` subresource with a merge patch, so it
+  never overwrites concurrent user edits to `spec`. Conflicts are requeued and
+  a deleted object is treated as a no-op, so the reconcile loop cannot fail
+  permanently on either.
+- Deletion removes the owned ConfigMap and Deployment (they also carry owner
+  references, so the API server's garbage collector reclaims them as well).
+
 ### Modifying the API definitions
 
 If you are editing the API definitions, generate the manifests such as CRs or CRDs using:

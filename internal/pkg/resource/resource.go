@@ -9,7 +9,28 @@ import (
 
 const DefaultImage = "jeffail/benthos:4.27"
 
-func NewDeployment(name string, namespace string, scope captainv1.PipelineSpec) *appsv1.Deployment {
+// ConfigMapName returns the name of the ConfigMap backing a Pipeline.
+func ConfigMapName(pipelineName string) string {
+	return "benthos-" + pipelineName
+}
+
+// ConfigMapData renders the ConfigMap payload for a Pipeline spec. The main
+// benthos.yaml is always present; additional files are added verbatim.
+func ConfigMapData(spec captainv1.PipelineSpec) map[string]string {
+	main := ""
+	if spec.Config != nil {
+		main = string(spec.Config.Raw)
+	}
+	data := map[string]string{
+		"benthos.yaml": main,
+	}
+	for file, config := range spec.ConfigFiles {
+		data[file] = config
+	}
+	return data
+}
+
+func NewDeployment(name string, namespace string, scope captainv1.PipelineSpec, releaseHash string) *appsv1.Deployment {
 	labels := map[string]string{
 		"app.kubernetes.io/name":     "benthos",
 		"app.kubernetes.io/instance": name,
@@ -48,7 +69,7 @@ func NewDeployment(name string, namespace string, scope captainv1.PipelineSpec) 
 				VolumeSource: corev1.VolumeSource{
 					ConfigMap: &corev1.ConfigMapVolumeSource{
 						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "benthos-" + name,
+							Name: ConfigMapName(name),
 						},
 					},
 				},
@@ -60,6 +81,14 @@ func NewDeployment(name string, namespace string, scope captainv1.PipelineSpec) 
 		podSpec.ImagePullSecrets = []corev1.LocalObjectReference{
 			{Name: scope.ImagePullSecret},
 		}
+	}
+
+	// The release hash lives on the pod template. Any change to the rendered
+	// release therefore produces a new template hash and Kubernetes performs
+	// exactly one rollout that converges on the newest Pipeline spec.
+	annotations := map[string]string{}
+	if releaseHash != "" {
+		annotations[ReleaseHashAnnotation] = releaseHash
 	}
 
 	return &appsv1.Deployment{
@@ -74,7 +103,8 @@ func NewDeployment(name string, namespace string, scope captainv1.PipelineSpec) 
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: labels,
+					Labels:      labels,
+					Annotations: annotations,
 				},
 				Spec: podSpec,
 			},

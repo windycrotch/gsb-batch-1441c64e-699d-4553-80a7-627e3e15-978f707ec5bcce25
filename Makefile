@@ -69,8 +69,12 @@ lint:
 
 
 .PHONY: test
-test: manifests generate fmt lint envtest ## Run tests.
+test: fmt lint envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out
+
+.PHONY: test-release-demo
+test-release-demo: envtest ## Run the end-to-end release lifecycle demo against a local envtest control plane.
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go run ./hack/release-demo
 
 ##@ Build
 

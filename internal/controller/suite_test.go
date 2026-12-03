@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -59,6 +60,9 @@ var _ = BeforeSuite(func() {
 
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")
+	// envtest stops its processes with SIGTERM, which Windows does not support.
+	// Terminate the child processes first so Stop() sees them as exited.
+	stopTestEnvProcesses(os.Getenv("KUBEBUILDER_ASSETS"))
 	err := testEnv.Stop()
 	Expect(err).NotTo(HaveOccurred())
 })

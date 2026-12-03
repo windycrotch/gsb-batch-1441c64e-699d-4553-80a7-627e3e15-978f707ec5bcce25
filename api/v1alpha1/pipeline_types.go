@@ -45,6 +45,29 @@ type PipelineStatus struct {
 	Phase string `json:"phase,omitempty"`
 	// AvailableReplicas is the amount of pods available from the deployment.
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
+
+	// ObservedReleaseHash is the release hash of the most recent Pipeline spec
+	// whose rollout completed successfully. It is used to detect configuration
+	// changes and to decide whether a new release has fully settled.
+	// +optional
+	ObservedReleaseHash string `json:"observedReleaseHash,omitempty"`
+
+	// PendingReleaseHash is the release hash of the configuration currently
+	// being rolled out. It identifies which release the ProgressingSince
+	// timestamp belongs to.
+	// +optional
+	PendingReleaseHash string `json:"pendingReleaseHash,omitempty"`
+
+	// ProgressingSince is the time at which the current release or scaling
+	// change started. It bounds how long a rollout may stay incomplete before
+	// the Pipeline is reported as failed.
+	// +optional
+	ProgressingSince *metav1.Time `json:"progressingSince,omitempty"`
+
+	// Message provides a human readable explanation of the current phase,
+	// especially when the phase is a failure.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // +kubebuilder:object:root=true
