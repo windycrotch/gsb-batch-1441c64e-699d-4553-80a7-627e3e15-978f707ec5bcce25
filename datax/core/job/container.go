@@ -16,6 +16,7 @@ package job
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -317,6 +318,15 @@ func (c *Container) schedule() (err error) {
 	}
 End:
 	c.wg.Wait()
+
+	// When the job context is canceled the task groups stop their running
+	// tasks, queued tasks and retry backoff. Return a cancellation-class
+	// error (wrapping context.Canceled) so callers can distinguish an external
+	// cancellation from an ordinary task failure, and never aggregate task
+	// errors as if the job had failed on its own.
+	if c.ctx.Err() != nil {
+		return fmt.Errorf("datax job(%v) canceled: %w", c.jobID, c.ctx.Err())
+	}
 
 	b := &strings.Builder{}
 	for _, t := range taskGroups {

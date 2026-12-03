@@ -93,77 +93,63 @@ func (c *Container) Do() error {
 	return c.Start()
 }
 
-// Start initiates the execution of tasks using the task scheduler based on the JSON configurations.
+// Start initiates the execution of all tasks in the task group. Each
+// taskExecer owns its bounded retry loop (including resource release and
+// context-aware backoff), so Start only has to enqueue every task, wait for
+// all task monitors and aggregate terminal errors.
 func (c *Container) Start() (err error) {
 	log.Infof("datax job(%v) taskgruop(%v)  start", c.jobID, c.taskGroupID)
 	defer log.Infof("datax job(%v) taskgruop(%v)  end", c.jobID, c.taskGroupID)
+
 	var taskConfigs []*config.JSON
 	if taskConfigs, err = c.Config().GetConfigArray(coreconst.DataxJobContent); err != nil {
 		return err
 	}
-	c.scheduler = schedule.NewTaskSchduler(
-		int(c.Config().GetInt64OrDefaullt(coreconst.DataxCoreContainerTaskGroupMaxWorkerNumber, 4)), len(taskConfigs))
+
+	workerNumber := int(c.Config().GetInt64OrDefaullt(
+		coreconst.DataxCoreContainerTaskGroupMaxWorkerNumber, 4))
+	c.scheduler = schedule.NewTaskSchduler(workerNumber, len(taskConfigs))
 	defer c.scheduler.Stop()
+
 	log.Infof("datax job(%v) taskgruop(%v) manager config", c.jobID, c.taskGroupID)
+	tasks := make([]*taskExecer, 0, len(taskConfigs))
 	for i := range taskConfigs {
 		var taskExecer *taskExecer
-
 		taskExecer, err = newTaskExecer(c.ctx, taskConfigs[i], c.jobID, c.taskGroupID, 0)
 		if err != nil {
 			return err
 		}
+		// The retry policy is configured at the task group level and shared
+		// by every task in the group.
+		taskExecer.retryMaxCount = c.retryMaxCount
+		taskExecer.retryInterval = c.retryInterval
+
 		// Add the task executor to the pending execution queue.
 		c.tasks.pushRemain(taskExecer)
+		tasks = append(tasks, taskExecer)
 	}
+
 	log.Infof("datax job(%v) taskgruop(%v) start tasks", c.jobID, c.taskGroupID)
-	var tasks []*taskExecer
-	for i := 0; i < len(taskConfigs); i++ {
-		// Move tasks from the pending execution queue to the running queue.
-		te, ok := c.tasks.popRemainAndAddRun()
-		if !ok {
-			continue
+	for _, te := range tasks {
+		// Move the task from the pending queue to the running queue.
+		if _, ok := c.tasks.popRemainAndAddRun(); !ok {
+			log.Errorf("datax job(%v) taskgruop(%v) task(%v) missing in pending queue",
+				c.jobID, c.taskGroupID, te.Key())
 		}
-		tasks = append(tasks, te)
-		// Begin the execution of tasks.
+		// Begin the execution of the task (its Do method drives retries).
 		if err = c.startTaskExecer(te); err != nil {
 			return
 		}
 	}
-	log.Infof("datax job(%v) taskgruop(%v) manage tasks", c.jobID, c.taskGroupID)
-	ticker := time.NewTicker(c.sleepInterval)
-	defer ticker.Stop()
-QueueLoop:
-	// The task queue is not empty.
-	for !c.tasks.isRunsEmpty() {
-		for !c.tasks.isEmpty() {
-			select {
-			case <-c.ctx.Done():
-				break QueueLoop
-			default:
-			}
-			// Move tasks from the pending execution queue to the running queue.
-			te, ok := c.tasks.popRemainAndAddRun()
-			if !ok {
-				select {
-				case <-ticker.C:
-				case <-c.ctx.Done():
-					break QueueLoop
-				}
-				continue
-			}
-			if err = c.startTaskExecer(te); err != nil {
-				return
-			}
-		}
-		select {
-		case <-c.ctx.Done():
-			break QueueLoop
-		case <-ticker.C:
-		}
-	}
+
 	log.Infof("datax job(%v) taskgruop(%v) wait tasks end", c.jobID, c.taskGroupID)
-	// Wait for all tasks to complete.
+	// Wait for all task monitor goroutines to finish.
 	c.wg.Wait()
+
+	// Cancellation has priority: when the owning context is canceled the group
+	// returns the context error directly so callers can recognize it as a
+	// cancellation rather than an ordinary task failure. No further retry is
+	// started because every task's Do loop observes the same context.
 	if c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
@@ -183,7 +169,10 @@ QueueLoop:
 	return nil
 }
 
-// startTaskExecer initiates a task.
+// startTaskExecer initiates a task by pushing it to the scheduler and spawning
+// a monitor that records the final result and periodically reports stats.
+// Retries are handled inside taskExecer.Do, so the monitor only observes the
+// terminal outcome.
 func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 	log.Debugf("datax job(%v) taskgruop(%v) task(%v) push", c.jobID, c.taskGroupID, te.Key())
 	c.wg.Add(1)
@@ -207,28 +196,16 @@ func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 		for {
 			select {
 			case te.Err = <-errChan:
-				// If a task fails and the number of retries does not exceed the maximum retry limit, and the task supports failure retries, then decide whether to retry the task.
-				if te.Err != nil && te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
-					log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
-						c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), te.Err)
-					// Close a task.
-					te.Shutdown()
-					timer := time.NewTimer(c.retryInterval)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-					case <-c.ctx.Done():
-						return
-					}
-					// Move a task from the running queue back to the pending execution queue.
-					c.tasks.removeRunAndPushRemain(te)
-				} else {
-					// Remove a task from the task scheduler.
-					c.tasks.removeRun(te)
-					c.setStats(te)
-				}
+				// The task reached a terminal state (success or retries
+				// exhausted). Remove it from the running queue and publish the
+				// final statistics.
+				c.tasks.removeRun(te)
+				c.setStats(te)
 				return
 			case <-c.ctx.Done():
+				// The container is canceled. Do is context-aware and stops
+				// its attempts/backoff; the scheduler Stop below waits for the
+				// worker running Do to wind down.
 				return
 			case <-statsTimer.C:
 				c.setStats(te)
