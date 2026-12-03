@@ -1,0 +1,75 @@
+model
+  schema 1.1
+
+# Authorization model of the embedded engine (TOOLMESH_AUTHZ_MODE=embedded).
+#
+# The store holds only the rules from configuration: grants (executor), which
+# subject may execute what, and denies (blocked), which subject may not. A deny
+# always wins over a grant. Everything else is passed with each check as
+# contextual tuples, so it can never drift from the configuration it comes from:
+#
+#   identity   user:<id> is member of company:<id>, subscriber of plan:<id> and
+#              assignee of role:<id>, as authentication established it
+#              (users.yaml, apikeys.yaml, TOOLMESH_AUTH_*)
+#   kits       user:<id> is holder of kit:<name> for every kit the caller
+#              holds at the time of the check; for a kit held in part (an
+#              approver granted some of its entries) user:<id> is executor of
+#              each object those entries stand for
+#   structure  tool:<name> belongs to instance:toolmesh, to backend:<name> (the
+#              backend the call is routed to), to access_class:<class> (the
+#              DADL access classification) and to backend_access:<both>
+#              (the tools of that backend with that classification)
+#
+# A kit is a role: the store holds what its holders may execute, and holding
+# it is a contextual tuple, so a kit ends without anything to delete.
+#
+# ToolMesh writes this model on first start and again whenever it changes.
+# Tuples written for an earlier version must stay valid: add types and
+# relations, never rename or remove one.
+
+type user
+
+type company
+  relations
+    define member: [user]
+
+type role
+  relations
+    define assignee: [user]
+
+type plan
+  relations
+    define subscriber: [user, company#member]
+
+type kit
+  relations
+    define holder: [user]
+
+type instance
+  relations
+    define executor: [user, user:*, company#member, role#assignee, plan#subscriber, kit#holder]
+    define blocked: [user, user:*, company#member, role#assignee, plan#subscriber]
+
+type backend
+  relations
+    define executor: [user, user:*, company#member, role#assignee, plan#subscriber, kit#holder]
+    define blocked: [user, user:*, company#member, role#assignee, plan#subscriber]
+
+type access_class
+  relations
+    define executor: [user, user:*, company#member, role#assignee, plan#subscriber, kit#holder]
+    define blocked: [user, user:*, company#member, role#assignee, plan#subscriber]
+
+type backend_access
+  relations
+    define executor: [user, kit#holder]
+
+type tool
+  relations
+    define instance: [instance]
+    define backend: [backend]
+    define access_class: [access_class]
+    define backend_access: [backend_access]
+    define executor: [user, user:*, company#member, role#assignee, plan#subscriber, kit#holder]
+    define blocked: [user, user:*, company#member, role#assignee, plan#subscriber] or blocked from instance or blocked from backend or blocked from access_class
+    define can_execute: (executor or executor from instance or executor from backend or executor from access_class or executor from backend_access) but not blocked

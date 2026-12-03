@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # full history so gitleaks can scan past commits
+      - name: Install gitleaks
+        env:
+          # Pin gitleaks; bump deliberately alongside a cleanup commit.
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz gitleaks
+      - name: Scan git history for secrets
+        run: ./gitleaks git --no-banner --redact --verbose .
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          # Pin to a known-good lint version. The action otherwise floats to
+          # the latest release; bump deliberately, alongside a cleanup commit,
+          # when adopting a newer version.
+          version: v2.12.2
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26"
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -v ./...
+
+      # The DADL files shipped in this repository were never checked by CI.
+      # Registry CI covers only what is published to the registry, so a file
+      # living anywhere else — here, or in a deployment's DADL directory —
+      # had no gate at all.
+      - name: Lint DADL files
+        run: |
+          CGO_ENABLED=0 go build -o lint-dadl ./cmd/lint-dadl
+          ./lint-dadl dadl
+
+      - name: Build
+        run: |
+          CGO_ENABLED=0 go build -o toolmesh ./cmd/toolmesh

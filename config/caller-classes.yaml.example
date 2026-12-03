@@ -1,0 +1,6 @@
+classes:
+  trusted:
+    - my-agent
+  standard:
+    - partner-*
+  # Everything else defaults to "untrusted"

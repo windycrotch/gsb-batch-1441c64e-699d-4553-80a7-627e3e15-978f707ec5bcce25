@@ -1,0 +1,108 @@
+# Who may call which tools (TOOLMESH_AUTHZ_MODE=embedded, the default).
+#
+# Without this file a preset applies (TOOLMESH_AUTHZ_PRESET, or one chosen at
+# startup; see docs/configuration.md, "Authorization"). With it, exactly the
+# grants and denies below apply. ToolMesh reads the file at startup and again
+# within a few seconds of every change; a file that does not parse is reported
+# in the log and leaves the rules in place.
+#
+# Copy to config/authz.yaml and adjust.
+
+# Optional: start from a preset and add the grants below to it.
+#   single-user  the owner (TOOLMESH_AUTH_USER) and role "admin": every tool
+#   team         single-user, plus plan "pro": every tool,
+#                plan "free": every tool classified as "read"
+#   open         every authenticated caller: every tool
+preset: single-user
+
+# Each grant names one subject and at least one target.
+#
+# Subjects (exactly one):
+#   user: <id>        the user ID from users.yaml (username), apikeys.yaml
+#                     (user_id) or TOOLMESH_AUTH_USER
+#   role: <name>      every caller with this role (roles: in users.yaml or
+#                     apikeys.yaml, TOOLMESH_AUTH_ROLES)
+#   plan: <name>      every caller on this plan (plan:, TOOLMESH_AUTH_PLAN)
+#   company: <id>     every caller of this company (company:, company_id:)
+#   everyone: true    every authenticated caller
+#
+# Targets (any combination):
+#   all_tools: true   every tool, including tools added later
+#   backends: [...]   every tool of these backends (the backend names from
+#                     backends.yaml; "echo" for the built-in tools)
+#   tools: [...]      single tools, by their full name (<backend>_<tool>)
+#   access: [...]     every tool whose DADL access classification is one of
+#                     these ("read", "write", "admin", "dangerous", ...)
+grants:
+  - plan: pro
+    backends: [github, deepl]
+
+  - plan: free
+    access: [read]
+
+  - role: support
+    tools: [zammad_list_tickets, zammad_get_ticket]
+
+  - company: acme
+    backends: [netbox]
+
+# Optional: denies have the same form as grants and win over every grant and
+# over the preset. A denied tool is refused, audited as denied and no longer
+# listed for that caller.
+denies:
+  - role: support
+    tools: [zammad_delete_ticket]
+
+# Optional: kits are named bundles of tools that a caller is granted as a
+# whole and for a limited time. A caller asks with request_grant and holds the
+# kit once an approver (below) has approved the request. Kits also show in
+# discovery (tools marked grant_required), in denials and in
+# tell_me_my_rights. A tool a kit covers is listed for every caller, so define
+# kits only for tools whose names may be seen.
+#
+#   description   required: what the kit is for, in plain language
+#   warning       optional: shown with the description
+#   grants        scopes: "*" every tool, <backend> every tool of a backend,
+#                 <backend>:<access> the tools of a backend with this access
+#                 classification, "*:<access>" those of any backend
+#   tools         single tools, by their full name (<backend>_<tool>)
+#   ttl_default   how long a grant of the kit lasts by default (e.g. 4h)
+#   ttl_max       and at most
+#
+# A call that a held kit covers passes the pre-execution gate on the
+# approver's word: gate policies without the directive
+# "toolmesh: enforce-with-kit" in their header comment are skipped for it,
+# the ones with it still run, and denies below still apply (see
+# docs/configuration.md, "Gate policies").
+#
+# kits:
+#   net-diag-read:
+#     description: "Network diagnosis (read-only)"
+#     grants: [graylog:read, unifi:read, netbox:read, checkmk:read]
+#     ttl_default: 4h
+#     ttl_max: 24h
+
+# Optional: approvers decide on requests for kits, with a key of their own:
+#
+#   key_sha256  on the approver API (GET /grants, POST /grants/<id>/approve|
+#               deny|revoke) with the key as bearer credential. Store the
+#               SHA-256 of the key, never the key:
+#                 key=$(openssl rand -hex 32); printf %s "$key" | sha256sum
+#   address     on the approval page (/approve/<id>, the link request_grant
+#               answers with) by signing with the key of this P2WPKH address
+#               (bc1q…, BIP-322). Make a key at /approve/ or use a wallet.
+#   kits        optional: the kits this approver may approve, by name as
+#               defined above; every kit when left out. Approving another
+#               kit is refused and audited, and the approval page offers
+#               only approvers who may approve its kit. Denying and
+#               revoking are open to every approver.
+#
+# MCP credentials do not work for approving; never give an agent an approver
+# key or signing key.
+#
+# approvers:
+#   - name: alice@example.com
+#     key_sha256: "<64 hex characters>"
+#   - name: bob@example.com
+#     address: bc1q…
+#     kits: [net-diag-read]
