@@ -331,15 +331,16 @@ func CheckQRLogin(c *gin.Context) {
 
 // UnifiedSearch 综合搜索与链接解析
 // @Summary 综合搜索与链接解析
-// @Description 兼容多源并发搜索以及链接智能解析，自动返回单曲、歌单或专辑数组。支持直接输入关键词或粘贴音乐平台的分享链接。
+// @Description 兼容多源并发搜索以及链接智能解析，自动返回单曲、歌单或专辑数组。支持直接输入关键词或粘贴音乐平台的分享链接。多源搜索在 timeout_ms 限定的统一等待上限内并发执行，部分平台失败或超时不影响其他平台结果，sources 字段给出逐平台归因。
 // @Tags Music
 // @Produce json
 // @Param q query string true "关键词或音乐分享链接" default(香水有毒) example(香水有毒)
 // @Param type query string false "搜索类型: song (单曲)、playlist (歌单) 或 album (专辑)" Enums(song, playlist, album) default(song)
 // @Param sources query []string false "指定的音源数组(留空则默认全平台)。例: netease, qq" collectionFormat(multi)
-// @Success 200 {object} Response "成功时返回解析的数据，包含歌曲、歌单或专辑列表"
+// @Param timeout_ms query int false "所有平台共享的等待上限(毫秒)，缺省或非法取 3000，最大 30000；超时平台记为 timeout 且不阻塞响应" default(3000)
+// @Success 200 {object} Response "成功时返回解析的数据，包含歌曲、歌单或专辑列表以及逐平台 sources 归因"
 // @Failure 400 {object} Response "不支持的链接解析"
-// @Failure 500 {object} Response "解析过程出现错误"
+// @Failure 500 {object} Response "链接解析过程出现错误"
 // @Router /api/v1/music/search [get]
 func UnifiedSearch(c *gin.Context) {
 	keyword := strings.TrimSpace(c.Query("q"))
@@ -358,10 +359,13 @@ func UnifiedSearch(c *gin.Context) {
 			sources = service.GetDefaultSourceNames()
 		}
 	}
+	sources = normalizeSearchSources(sources)
+	waitTimeout := parseSearchTimeout(c.Query("timeout_ms"))
 
 	var allSongs []model.Song
 	var allPlaylists []model.Playlist
 	var allAlbums []model.Playlist
+	var sourceStatuses []SourceStatus
 	var errorMsg string
 
 	if isShareLink(keyword) {
@@ -407,52 +411,15 @@ func UnifiedSearch(c *gin.Context) {
 		}
 		if !parsed {
 			errorMsg = fmt.Sprintf("解析失败: 暂不支持 %s 平台的此链接类型或解析出错", src)
+			sourceStatuses = []SourceStatus{{Source: src, Status: sourceStatusError, Error: errorMsg}}
+		} else {
+			sourceStatuses = []SourceStatus{{Source: src, Status: sourceStatusOK}}
 		}
 	} else {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-
-		for _, src := range sources {
-			wg.Add(1)
-			go func(s string) {
-				defer wg.Done()
-				if searchType == "album" {
-					if fn := service.GetAlbumSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allAlbums = append(allAlbums, res...)
-							mu.Unlock()
-						}
-					}
-				} else if searchType == "playlist" {
-					if fn := service.GetPlaylistSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allPlaylists = append(allPlaylists, res...)
-							mu.Unlock()
-						}
-					}
-				} else {
-					if fn := service.GetSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allSongs = append(allSongs, res...)
-							mu.Unlock()
-						}
-					}
-				}
-			}(src)
-		}
-		wg.Wait()
+		// 关键词搜索：所有平台共享同一等待上限，部分成功可交付，失败/超时可归因。
+		allSongs, allPlaylists, allAlbums, sourceStatuses = aggregateKeywordSearch(
+			keyword, searchType, sources, waitTimeout, searchLookups,
+		)
 	}
 
 	if errorMsg != "" {
@@ -468,6 +435,7 @@ func UnifiedSearch(c *gin.Context) {
 			"songs":     allSongs,
 			"playlists": allPlaylists,
 			"albums":    allAlbums,
+			"sources":   sourceStatuses,
 		},
 	})
 }

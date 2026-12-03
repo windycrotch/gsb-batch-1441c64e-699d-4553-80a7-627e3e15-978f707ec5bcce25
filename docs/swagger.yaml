@@ -287,7 +287,8 @@ paths:
       - Music
   /api/v1/music/search:
     get:
-      description: 兼容多源并发搜索以及链接智能解析，自动返回单曲、歌单或专辑数组。支持直接输入关键词或粘贴音乐平台的分享链接。
+      description: 兼容多源并发搜索以及链接智能解析，自动返回单曲、歌单或专辑数组。支持直接输入关键词或粘贴音乐平台的分享链接。多源搜索在 timeout_ms
+        限定的统一等待上限内并发执行，部分平台失败或超时不影响其他平台结果，sources 字段给出逐平台归因。
       parameters:
       - default: 香水有毒
         description: 关键词或音乐分享链接
@@ -312,11 +313,16 @@ paths:
           type: string
         name: sources
         type: array
+      - default: 3000
+        description: 所有平台共享的等待上限(毫秒)，缺省或非法取 3000，最大 30000；超时平台记为 timeout 且不阻塞响应
+        in: query
+        name: timeout_ms
+        type: integer
       produces:
       - application/json
       responses:
         "200":
-          description: 成功时返回解析的数据，包含歌曲、歌单或专辑列表
+          description: 成功时返回解析的数据，包含歌曲、歌单或专辑列表以及逐平台 sources 归因
           schema:
             $ref: '#/definitions/handler.Response'
         "400":
@@ -324,7 +330,7 @@ paths:
           schema:
             $ref: '#/definitions/handler.Response'
         "500":
-          description: 解析过程出现错误
+          description: 链接解析过程出现错误
           schema:
             $ref: '#/definitions/handler.Response'
       summary: 综合搜索与链接解析
