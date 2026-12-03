@@ -10,6 +10,7 @@ import (
 
 	"github.com/y0f/gophling/v2/internal/auth"
 	db "github.com/y0f/gophling/v2/internal/gen/db"
+	"github.com/y0f/gophling/v2/internal/idempotency"
 )
 
 type fakeRepo struct {
@@ -36,7 +37,17 @@ func (f *fakeRepo) Update(_ context.Context, id uuid.UUID, in Input) (db.Widget,
 	return db.Widget{ID: id, Name: in.Name}, nil
 }
 
+func (f *fakeRepo) UpdateIdempotent(_ context.Context, id uuid.UUID, in Input, _ idempotency.Claim) (db.Widget, error) {
+	f.updateCalled = true
+	return db.Widget{ID: id, Name: in.Name}, nil
+}
+
 func (f *fakeRepo) Delete(_ context.Context, _ uuid.UUID) error {
+	f.deleteCalled = true
+	return nil
+}
+
+func (f *fakeRepo) DeleteIdempotent(_ context.Context, _ uuid.UUID, _ idempotency.Claim) error {
 	f.deleteCalled = true
 	return nil
 }

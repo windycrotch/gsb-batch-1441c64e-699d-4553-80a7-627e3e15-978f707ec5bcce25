@@ -46,7 +46,10 @@ paths:
         Send an Idempotency-Key header (up to 255 characters) to make the
         request safe to retry. A retry with the same key and body replays the
         stored response with `Idempotency-Replayed: true`; reusing the key for a
-        different body is a 409. Only this operation honors the header.
+        different body is a 409. The same protection is available on replace and
+        delete.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       # forge:end idempotency
       requestBody:
         required: true
@@ -102,6 +105,17 @@ paths:
       operationId: updateWidget
       security:
         - bearerAuth: []
+      # forge:begin idempotency
+      description: |
+        Send an Idempotency-Key header (up to 255 characters) to make the
+        request safe to retry. A retry with the same key and body replays the
+        stored response with `Idempotency-Replayed: true`; reusing the key for a
+        different body is a 409.
+      # forge:end idempotency
+      parameters:
+        # forge:begin idempotency
+        - $ref: "#/components/parameters/IdempotencyKey"
+        # forge:end idempotency
       requestBody:
         required: true
         content:
@@ -111,10 +125,24 @@ paths:
       responses:
         "200":
           description: The updated widget.
+          headers:
+            # forge:begin idempotency
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+              description: Set when this is the stored response replayed for a repeated Idempotency-Key.
+            # forge:end idempotency
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Widget"
+        # forge:begin idempotency
+        "409":
+          description: The Idempotency-Key was already used for a different request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        # forge:end idempotency
         default:
           $ref: "#/components/responses/Problem"
     delete:
@@ -123,9 +151,33 @@ paths:
       operationId: deleteWidget
       security:
         - bearerAuth: []
+      # forge:begin idempotency
+      description: |
+        Send an Idempotency-Key header (up to 255 characters) to make the
+        request safe to retry. A retry with the same key replays the stored 204
+        with `Idempotency-Replayed: true`, even after the widget is gone;
+        reusing the key for a different request is a 409. A delete without the
+        header of an already-deleted widget is a 404.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      # forge:end idempotency
       responses:
         "204":
           description: The widget was deleted.
+          headers:
+            # forge:begin idempotency
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+              description: Set when this is the stored response replayed for a repeated Idempotency-Key.
+            # forge:end idempotency
+        # forge:begin idempotency
+        "409":
+          description: The Idempotency-Key was already used for a different request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        # forge:end idempotency
         default:
           $ref: "#/components/responses/Problem"
 # forge:end example
@@ -136,6 +188,19 @@ components:
       scheme: bearer
       bearerFormat: JWT
   parameters:
+    # forge:begin idempotency
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 255
+      description: >-
+        Client-chosen key making the write safe to retry. A repeated key with
+        the same request body replays the original response; a different body
+        with the same key is a 409. Keys are scoped to the authenticated caller.
+    # forge:end idempotency
     Limit:
       name: limit
       in: query

@@ -29,6 +29,8 @@ type Repository interface {
 	Create(ctx context.Context, in Input) (db.{{.Pascal}}, error)
 	{{- if .Idempotency}}
 	CreateIdempotent(ctx context.Context, in Input, claim idempotency.Claim) (db.{{.Pascal}}, error)
+	UpdateIdempotent(ctx context.Context, id uuid.UUID, in Input, claim idempotency.Claim) (db.{{.Pascal}}, error)
+	DeleteIdempotent(ctx context.Context, id uuid.UUID, claim idempotency.Claim) error
 	{{- end}}
 	Get(ctx context.Context, id uuid.UUID) (db.{{.Pascal}}, error)
 	List(ctx context.Context, limit, offset int32) ([]db.{{.Pascal}}, int64, error)
@@ -127,20 +129,7 @@ func (r *pgRepository) List(ctx context.Context, limit, offset int32) ([]db.{{.P
 func (r *pgRepository) Update(ctx context.Context, id uuid.UUID, in Input) (db.{{.Pascal}}, error) {
 	var updated db.{{.Pascal}}
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		var err error
-		updated, err = db.New(tx).Update{{.Pascal}}(ctx, id, in.Name)
-		if err != nil {
-			return err
-		}
-		{{if .Outbox}}
-		body, err := json.Marshal(toResponse(updated))
-		if err != nil {
-			return err
-		}
-		return outbox.Enqueue(ctx, tx, id, "{{.Snake}}.updated", body)
-		{{- else}}
-		return nil
-		{{- end}}
+		return r.update(ctx, tx, id, in, &updated)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return db.{{.Pascal}}{}, ErrNotFound
@@ -151,21 +140,31 @@ func (r *pgRepository) Update(ctx context.Context, id uuid.UUID, in Input) (db.{
 	return updated, nil
 }
 
+// update writes the replace{{if .Outbox}} and its event{{end}} inside tx.
+func (r *pgRepository) update(ctx context.Context, tx pgx.Tx, id uuid.UUID, in Input, updated *db.{{.Pascal}}) error {
+	row, err := db.New(tx).Update{{.Pascal}}(ctx, id, in.Name)
+	if err != nil {
+		return err
+	}
+	{{if .Outbox}}
+	body, err := json.Marshal(toResponse(row))
+	if err != nil {
+		return err
+	}
+	if err := outbox.Enqueue(ctx, tx, id, "{{.Snake}}.updated", body); err != nil {
+		return err
+	}
+	{{- end}}
+	*updated = row
+	return nil
+}
+
 {{if .Outbox -}}
 // Delete removes the {{.Snake}} and records its deletion event in one
 // transaction. A missing row rolls back so no event is left behind.
 func (r *pgRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	err := database.WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		rows, txErr := db.New(tx).Delete{{.Pascal}}(ctx, id)
-		if txErr != nil {
-			return txErr
-		}
-		if rows == 0 {
-			return ErrNotFound
-		}
-		// Only the identity: the row is gone, and a subscriber that needs the
-		// last state has it from the preceding events.
-		return outbox.Enqueue(ctx, tx, id, "{{.Snake}}.deleted", []byte(`{"id":"`+id.String()+`"}`))
+		return r.delete(ctx, tx, id)
 	})
 	if errors.Is(err, ErrNotFound) {
 		return ErrNotFound
@@ -174,6 +173,21 @@ func (r *pgRepository) Delete(ctx context.Context, id uuid.UUID) error {
 		return fmt.Errorf("delete {{.Snake}}: %w", err)
 	}
 	return nil
+}
+
+// delete writes the removal and its event inside tx. A missing row is an error
+// so no event is left behind.
+func (r *pgRepository) delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	rows, err := db.New(tx).Delete{{.Pascal}}(ctx, id)
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrNotFound
+	}
+	// Only the identity: the row is gone, and a subscriber that needs the
+	// last state has it from the preceding events.
+	return outbox.Enqueue(ctx, tx, id, "{{.Snake}}.deleted", []byte(`{"id":"`+id.String()+`"}`))
 }
 
 {{- else}}

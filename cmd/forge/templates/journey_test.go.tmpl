@@ -121,8 +121,27 @@ func TestGeneratedResourceJourney(t *testing.T) {
 			}
 			check(send("POST", path, "denied", `{"name":"retry"}`, resource+"-retry"), 403)
 			check(send("POST", path, "allowed", `{"name":"different"}`, resource+"-retry"), 409)
+
+			firstUpdate := send("PUT", location, "allowed", `{"name":"retry-update"}`, resource+"-update")
+			replayUpdate := send("PUT", location, "allowed", `{"name":"retry-update"}`, resource+"-update")
+			check(firstUpdate, 200)
+			check(replayUpdate, 200)
+			if replayUpdate.Header().Get("Idempotency-Replayed") != "true" || firstUpdate.Body.String() != replayUpdate.Body.String() {
+				t.Fatal("idempotent update did not replay the stored response")
+			}
+			check(send("PUT", location, "allowed", `{"name":"different"}`, resource+"-update"), 409)
 			{{end}} check(send("DELETE", location, "denied", "", ""), 403)
+			{{if .Idempotency}}
+			check(send("DELETE", location, "allowed", "", resource+"-delete"), 204)
+			replayDelete := send("DELETE", location, "allowed", "", resource+"-delete")
+			check(replayDelete, 204)
+			if replayDelete.Header().Get("Idempotency-Replayed") != "true" || replayDelete.Body.Len() != 0 {
+				t.Fatal("idempotent delete did not replay the stored 204")
+			}
+			check(send("DELETE", location, "allowed", "", resource+"-fresh-delete"), 404)
+			{{else}}
 			check(send("DELETE", location, "allowed", "", ""), 204)
+			{{end}}
 			check(send("GET", location, "", "", ""), 404)
 		})
 	}

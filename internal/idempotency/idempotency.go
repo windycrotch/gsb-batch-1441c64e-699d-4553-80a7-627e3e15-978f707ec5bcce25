@@ -1,9 +1,10 @@
-// Package idempotency stores and replays responses to create requests keyed by
+// Package idempotency stores and replays responses to write requests keyed by
 // a client-supplied Idempotency-Key, so retries do not duplicate side effects.
-// The key is written in the same transaction as the state change it guards,
-// which makes concurrent retries safe as well as sequential ones. This package
-// owns lookup, hashing, and the time-to-live, and in claim.go the HTTP side a
-// resource's create shares: claiming a key, replaying, and storing a response.
+// A key is claimed in its own transaction before the guarded write runs and
+// finished with the response in the write's transaction, which makes concurrent
+// retries safe as well as sequential ones. This package owns lookup, hashing,
+// the time-to-live, and the HTTP side a resource's writes share (claim.go):
+// claiming a key, waiting on an in-flight claim, replaying, and finishing.
 package idempotency
 
 import (
@@ -24,6 +25,11 @@ import (
 // ErrConflict is returned when a key is reused with a different request body,
 // which the caller should surface as HTTP 409.
 var ErrConflict = errors.New("idempotency key reused with a different request")
+
+// ErrPending means the key is held by a request that has not stored its
+// response yet. A same-request retry waits for it; a different request is a
+// conflict.
+var ErrPending = errors.New("idempotency key claimed by an in-flight request")
 
 // Record is a previously stored response.
 type Record struct {
@@ -54,7 +60,8 @@ func Hash(parts ...[]byte) string {
 }
 
 // Lookup returns the stored response for key. If the key exists but was stored
-// for a different request fingerprint, it returns ErrConflict.
+// for a different request fingerprint, it returns ErrConflict. If the key is
+// claimed by a request still in flight, it returns ErrPending.
 func (s *Store) Lookup(ctx context.Context, key, requestHash string) (*Record, error) {
 	row, err := db.New(s.pool).GetIdempotencyKey(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -66,11 +73,19 @@ func (s *Store) Lookup(ctx context.Context, key, requestHash string) (*Record, e
 	if row.RequestHash != requestHash {
 		return nil, ErrConflict
 	}
-	return &Record{Status: int(row.ResponseStatus), Body: row.ResponseBody}, nil
+	if row.Pending {
+		return nil, ErrPending
+	}
+	if row.ResponseStatus == nil {
+		return nil, fmt.Errorf("finished idempotency key %q has no stored response", key)
+	}
+	return &Record{Status: int(*row.ResponseStatus), Body: row.ResponseBody}, nil
 }
 
 // PurgeExpired deletes keys whose TTL has passed and returns how many were
-// removed. Run it periodically so the table does not grow without bound.
+// removed. Run it periodically so the table does not grow without bound. It
+// also reclaims a pending row whose request never finished, so its key becomes
+// available again once the TTL passes.
 func (s *Store) PurgeExpired(ctx context.Context) (int64, error) {
 	n, err := db.New(s.pool).PurgeExpiredIdempotencyKeys(ctx)
 	if err != nil {

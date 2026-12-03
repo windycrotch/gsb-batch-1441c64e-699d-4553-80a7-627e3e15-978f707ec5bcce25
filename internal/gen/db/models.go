@@ -14,10 +14,11 @@ import (
 type IdempotencyKey struct {
 	Key            string
 	RequestHash    string
-	ResponseStatus int32
+	ResponseStatus *int32
 	ResponseBody   []byte
 	CreatedAt      time.Time
 	ExpiresAt      time.Time
+	Pending        bool
 }
 
 type OutboxMessage struct {

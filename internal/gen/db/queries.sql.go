@@ -12,6 +12,30 @@ import (
 	"github.com/google/uuid"
 )
 
+const claimIdempotencyKey = `-- name: ClaimIdempotencyKey :execrows
+INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, expires_at, pending)
+VALUES ($1, $2, NULL, NULL, $3, TRUE)
+ON CONFLICT (key) DO UPDATE
+SET request_hash  = EXCLUDED.request_hash,
+    response_status = NULL,
+    response_body   = NULL,
+    expires_at      = EXCLUDED.expires_at,
+    pending         = TRUE
+WHERE idempotency_keys.expires_at <= now()
+`
+
+// ClaimIdempotencyKey reserves key for an in-flight request. A live finished
+// row means the key is already taken (0 rows); a live pending row blocks until
+// the in-flight transaction ends, then fails here so the caller replays its
+// result. An expired row is reclaimed in place, pending again.
+func (q *Queries) ClaimIdempotencyKey(ctx context.Context, key string, requestHash string, expiresAt time.Time) (int64, error) {
+	result, err := q.db.Exec(ctx, claimIdempotencyKey, key, requestHash, expiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countWidgets = `-- name: CountWidgets :one
 SELECT count(*) FROM widgets
 `
@@ -123,8 +147,27 @@ func (q *Queries) FetchUnpublishedOutbox(ctx context.Context, limit int32) ([]Ou
 	return items, nil
 }
 
+const finishIdempotencyKey = `-- name: FinishIdempotencyKey :execrows
+UPDATE idempotency_keys
+SET response_status = $2,
+    response_body   = $3,
+    pending         = FALSE
+WHERE key = $1 AND pending = TRUE
+`
+
+// FinishIdempotencyKey stores the response of the request that holds key. It
+// only touches the pending row of this transaction, so a finished replay row can
+// never be overwritten.
+func (q *Queries) FinishIdempotencyKey(ctx context.Context, key string, responseStatus *int32, responseBody []byte) (int64, error) {
+	result, err := q.db.Exec(ctx, finishIdempotencyKey, key, responseStatus, responseBody)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getIdempotencyKey = `-- name: GetIdempotencyKey :one
-SELECT key, request_hash, response_status, response_body, created_at, expires_at FROM idempotency_keys
+SELECT key, request_hash, response_status, response_body, created_at, expires_at, pending FROM idempotency_keys
 WHERE key = $1 AND expires_at > now()
 `
 
@@ -138,6 +181,7 @@ func (q *Queries) GetIdempotencyKey(ctx context.Context, key string) (Idempotenc
 		&i.ResponseBody,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.Pending,
 	)
 	return i, err
 }
@@ -212,39 +256,6 @@ WHERE expires_at <= now()
 
 func (q *Queries) PurgeExpiredIdempotencyKeys(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, purgeExpiredIdempotencyKeys)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const putIdempotencyKey = `-- name: PutIdempotencyKey :execrows
-INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, expires_at)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (key) DO UPDATE
-SET request_hash    = EXCLUDED.request_hash,
-    response_status = EXCLUDED.response_status,
-    response_body   = EXCLUDED.response_body,
-    expires_at      = EXCLUDED.expires_at
-WHERE idempotency_keys.expires_at <= now()
-`
-
-type PutIdempotencyKeyParams struct {
-	Key            string
-	RequestHash    string
-	ResponseStatus int32
-	ResponseBody   []byte
-	ExpiresAt      time.Time
-}
-
-func (q *Queries) PutIdempotencyKey(ctx context.Context, arg PutIdempotencyKeyParams) (int64, error) {
-	result, err := q.db.Exec(ctx, putIdempotencyKey,
-		arg.Key,
-		arg.RequestHash,
-		arg.ResponseStatus,
-		arg.ResponseBody,
-		arg.ExpiresAt,
-	)
 	if err != nil {
 		return 0, err
 	}

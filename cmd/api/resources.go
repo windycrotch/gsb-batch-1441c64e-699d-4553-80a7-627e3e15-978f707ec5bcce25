@@ -48,20 +48,20 @@ func (a *applicationAPI) ListWidgets(w http.ResponseWriter, r *http.Request, par
 	a.widget.ListWidgets(w, r, params)
 }
 
-func (a *applicationAPI) CreateWidget(w http.ResponseWriter, r *http.Request) {
-	a.widget.CreateWidget(w, r)
+func (a *applicationAPI) CreateWidget(w http.ResponseWriter, r *http.Request, params api.CreateWidgetParams) {
+	a.widget.CreateWidget(w, r, params)
 }
 
 func (a *applicationAPI) GetWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID) {
 	a.widget.GetWidget(w, r, id)
 }
 
-func (a *applicationAPI) UpdateWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID) {
-	a.widget.UpdateWidget(w, r, id)
+func (a *applicationAPI) UpdateWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID, params api.UpdateWidgetParams) {
+	a.widget.UpdateWidget(w, r, id, params)
 }
 
-func (a *applicationAPI) DeleteWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID) {
-	a.widget.DeleteWidget(w, r, id)
+func (a *applicationAPI) DeleteWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID, params api.DeleteWidgetParams) {
+	a.widget.DeleteWidget(w, r, id, params)
 }
 
 //forge:end example

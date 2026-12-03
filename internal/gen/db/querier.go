@@ -12,6 +12,11 @@ import (
 )
 
 type Querier interface {
+	// ClaimIdempotencyKey reserves key for an in-flight request. A live finished
+	// row means the key is already taken (0 rows); a live pending row blocks until
+	// the in-flight transaction ends, then fails here so the caller replays its
+	// result. An expired row is reclaimed in place, pending again.
+	ClaimIdempotencyKey(ctx context.Context, key string, requestHash string, expiresAt time.Time) (int64, error)
 	CountWidgets(ctx context.Context) (int64, error)
 	CreateWidget(ctx context.Context, name string, description string, status string) (Widget, error)
 	// Deletes at most max_rows rows per call, so a large backlog is purged in
@@ -20,12 +25,15 @@ type Querier interface {
 	DeleteWidget(ctx context.Context, id uuid.UUID) (int64, error)
 	EnqueueOutboxMessage(ctx context.Context, aggregateID uuid.UUID, eventType string, payload []byte) error
 	FetchUnpublishedOutbox(ctx context.Context, limit int32) ([]OutboxMessage, error)
+	// FinishIdempotencyKey stores the response of the request that holds key. It
+	// only touches the pending row of this transaction, so a finished replay row can
+	// never be overwritten.
+	FinishIdempotencyKey(ctx context.Context, key string, responseStatus *int32, responseBody []byte) (int64, error)
 	GetIdempotencyKey(ctx context.Context, key string) (IdempotencyKey, error)
 	GetWidget(ctx context.Context, id uuid.UUID) (Widget, error)
 	ListWidgets(ctx context.Context, limit int32, offset int32) ([]Widget, error)
 	MarkOutboxPublished(ctx context.Context, ids []int64) error
 	PurgeExpiredIdempotencyKeys(ctx context.Context) (int64, error)
-	PutIdempotencyKey(ctx context.Context, arg PutIdempotencyKeyParams) (int64, error)
 	// Backs the message off exponentially (2s, 4s, 8s, ... capped at one
 	// hour) so a message the publisher keeps rejecting is retried rarely instead
 	// of on every poll.

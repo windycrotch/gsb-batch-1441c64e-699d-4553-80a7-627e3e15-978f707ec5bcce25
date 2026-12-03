@@ -19,9 +19,18 @@
       tags: [{{.Table}}]
       summary: Create a {{.Snake}}
       operationId: create{{.Pascal}}
-      description: Requires the {{.Table}}:write permission.{{if .Idempotency}} An Idempotency-Key header makes retries replay the stored response; a different body with the same key returns 409.{{end}}
+      description: Requires the {{.Table}}:write permission.{{if .Idempotency}} An Idempotency-Key header makes retries replay the stored response; a different body with the same key returns 409. The same protection is available on replace and delete.{{end}}
       security:
         - bearerAuth: []
+      {{- if .Idempotency}}
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 255
+      {{- end}}
       requestBody:
         required: true
         content:
@@ -34,12 +43,19 @@
           headers:
             Location:
               schema: { type: string }
-{{if .Idempotency}}            Idempotency-Replayed:
+            {{- if .Idempotency}}
+            Idempotency-Replayed:
               schema: { type: string, enum: ["true"] }
-{{end}}          content:
+            {{- end}}
+          content:
             application/json:
               schema:
                 $ref: "#/components/schemas/{{.Pascal}}"
+        {{- if .Idempotency}}
+        "409":
+          description: The Idempotency-Key was already used for a different request.
+          $ref: "#/components/responses/Problem"
+        {{- end}}
         default:
           $ref: "#/components/responses/Problem"
   /v1/{{.Table}}/{id}:
@@ -62,9 +78,18 @@
       tags: [{{.Table}}]
       summary: Replace a {{.Snake}}
       operationId: update{{.Pascal}}
-      description: Requires the {{.Table}}:write permission.
+      description: Requires the {{.Table}}:write permission.{{if .Idempotency}} An Idempotency-Key header makes retries replay the stored response; a different body with the same key returns 409.{{end}}
       security:
         - bearerAuth: []
+      {{- if .Idempotency}}
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 255
+      {{- end}}
       requestBody:
         required: true
         content:
@@ -74,21 +99,50 @@
       responses:
         "200":
           description: The updated {{.Snake}}.
+          headers:
+            {{- if .Idempotency}}
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+            {{- end}}
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/{{.Pascal}}"
+        {{- if .Idempotency}}
+        "409":
+          description: The Idempotency-Key was already used for a different request.
+          $ref: "#/components/responses/Problem"
+        {{- end}}
         default:
           $ref: "#/components/responses/Problem"
     delete:
       tags: [{{.Table}}]
       summary: Delete a {{.Snake}}
       operationId: delete{{.Pascal}}
-      description: Requires the {{.Table}}:write permission.
+      description: Requires the {{.Table}}:write permission.{{if .Idempotency}} An Idempotency-Key header makes retries replay the stored 204, even after the row is gone; reusing the key for a different request returns 409.{{end}}
       security:
         - bearerAuth: []
+      {{- if .Idempotency}}
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 255
+      {{- end}}
       responses:
         "204":
           description: The {{.Snake}} was deleted.
+          headers:
+            {{- if .Idempotency}}
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+            {{- end}}
+        {{- if .Idempotency}}
+        "409":
+          description: The Idempotency-Key was already used for a different request.
+          $ref: "#/components/responses/Problem"
+        {{- end}}
         default:
           $ref: "#/components/responses/Problem"

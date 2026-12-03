@@ -10,6 +10,9 @@ import (
 
 	"{{.Module}}/internal/auth"
 	db "{{.Module}}/internal/gen/db"
+	{{- if .Idempotency}}
+	"{{.Module}}/internal/idempotency"
+	{{- end}}
 )
 
 type fakeRepo struct {
@@ -60,6 +63,16 @@ func (f *fakeRepo) Update(_ context.Context, id uuid.UUID, in Input) (db.{{.Pasc
 	f.last = db.{{.Pascal}}{ID: id, Name: in.Name}
 	return f.last, nil
 }
+
+{{- if .Idempotency}}
+
+func (f *fakeRepo) UpdateIdempotent(_ context.Context, id uuid.UUID, in Input, _ idempotency.Claim) (db.{{.Pascal}}, error) {
+	f.last = db.{{.Pascal}}{ID: id, Name: in.Name}
+	return f.last, nil
+}
+
+func (f *fakeRepo) DeleteIdempotent(_ context.Context, _ uuid.UUID, _ idempotency.Claim) error { return nil }
+{{- end}}
 
 func TestServiceMutationsRequirePermission(t *testing.T) {
 	repo := &fakeRepo{}

@@ -4,6 +4,7 @@ package server_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func doIdempotent(t *testing.T, srv *httptest.Server, token, key, body string) *http.Response {
@@ -162,5 +165,118 @@ func TestIdempotencyKeyIsScopedToPrincipal(t *testing.T) {
 	}
 	if !strings.Contains(string(secondBody), `"from-b"`) {
 		t.Fatalf("second response = %s, want the second caller's own widget", secondBody)
+	}
+}
+
+func createWidgetForIdempotency(t *testing.T, srv *httptest.Server, token, name string) string {
+	t.Helper()
+	resp := do(t, srv, http.MethodPost, "/v1/widgets", token, `{"name":"`+name+`"}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("setup create = %d %s", resp.StatusCode, body)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	return "/v1/widgets/" + created.ID
+}
+
+func doWithIdempotencyKey(t *testing.T, srv *httptest.Server, method, path, token, key, body string) *http.Response {
+	t.Helper()
+	return doWithHeaders(t, srv, method, path, token, body, map[string]string{"Idempotency-Key": key})
+}
+
+// Update replays the original response for a repeated key, and returns 409
+// when the same key arrives with a different body.
+func TestUpdateIdempotentReplayAndConflict(t *testing.T) {
+	t.Parallel()
+	srv, token, _ := newTestServer(t)
+	path := createWidgetForIdempotency(t, srv, token, "alpha")
+	body := `{"name":"beta","status":"archived"}`
+
+	first := doWithIdempotencyKey(t, srv, http.MethodPut, path, token, "update-key", body)
+	defer first.Body.Close()
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("first update = %d", first.StatusCode)
+	}
+	firstBody, _ := io.ReadAll(first.Body)
+
+	replay := doWithIdempotencyKey(t, srv, http.MethodPut, path, token, "update-key", body)
+	defer replay.Body.Close()
+	if replay.StatusCode != http.StatusOK {
+		t.Fatalf("replay = %d, want 200", replay.StatusCode)
+	}
+	if replay.Header.Get("Idempotency-Replayed") != "true" {
+		t.Error("replay missing Idempotency-Replayed header")
+	}
+	replayBody, _ := io.ReadAll(replay.Body)
+	if !bytes.Equal(firstBody, replayBody) {
+		t.Errorf("replay body = %s, want %s", replayBody, firstBody)
+	}
+
+	conflict := doWithIdempotencyKey(t, srv, http.MethodPut, path, token, "update-key", `{"name":"gamma"}`)
+	defer conflict.Body.Close()
+	if conflict.StatusCode != http.StatusConflict {
+		t.Fatalf("different body = %d, want 409", conflict.StatusCode)
+	}
+
+	// The conflicting request must not have changed the stored widget.
+	read := do(t, srv, http.MethodGet, path, "", "")
+	defer read.Body.Close()
+	readBody, _ := io.ReadAll(read.Body)
+	if !strings.Contains(string(readBody), `"name":"beta"`) {
+		t.Fatalf("widget changed after a 409: %s", readBody)
+	}
+}
+
+// Delete replays the stored 204 for a repeated key while the widget is gone; a
+// fresh key against the same path is a normal 404.
+func TestDeleteIdempotentReplayAndFreshKey404(t *testing.T) {
+	t.Parallel()
+	srv, token, _ := newTestServer(t)
+	path := createWidgetForIdempotency(t, srv, token, "alpha")
+
+	first := doWithIdempotencyKey(t, srv, http.MethodDelete, path, token, "delete-key", "")
+	defer first.Body.Close()
+	if first.StatusCode != http.StatusNoContent {
+		t.Fatalf("first delete = %d, want 204", first.StatusCode)
+	}
+
+	replay := doWithIdempotencyKey(t, srv, http.MethodDelete, path, token, "delete-key", "")
+	defer replay.Body.Close()
+	if replay.StatusCode != http.StatusNoContent {
+		t.Fatalf("replay = %d, want 204", replay.StatusCode)
+	}
+	if replay.Header.Get("Idempotency-Replayed") != "true" {
+		t.Error("replay missing Idempotency-Replayed header")
+	}
+
+	fresh := doWithIdempotencyKey(t, srv, http.MethodDelete, path, token, "another-delete-key", "")
+	defer fresh.Body.Close()
+	if fresh.StatusCode != http.StatusNotFound {
+		t.Fatalf("new-key delete of a missing widget = %d, want 404", fresh.StatusCode)
+	}
+}
+
+// A delete that fails with 404 does not keep the key.
+func TestFailedIdempotentDeleteReleasesKey(t *testing.T) {
+	t.Parallel()
+	srv, token, _ := newTestServer(t)
+	path := createWidgetForIdempotency(t, srv, token, "alpha")
+	missing := "/v1/widgets/" + uuid.NewString()
+
+	first := doWithIdempotencyKey(t, srv, http.MethodDelete, missing, token, "released-delete-key", "")
+	defer first.Body.Close()
+	if first.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete missing widget = %d, want 404", first.StatusCode)
+	}
+	retry := doWithIdempotencyKey(t, srv, http.MethodDelete, path, token, "released-delete-key", "")
+	defer retry.Body.Close()
+	if retry.StatusCode != http.StatusNoContent {
+		t.Fatalf("retry with the released key = %d, want 204", retry.StatusCode)
 	}
 }

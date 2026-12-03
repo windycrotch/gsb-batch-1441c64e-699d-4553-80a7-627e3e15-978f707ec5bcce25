@@ -144,6 +144,18 @@ func TestDockerAPI(t *testing.T) {
 		t.Fatal("created response has no ID")
 	}
 	send(http.MethodPut, location, token, `{"name":"updated"}`, "", http.StatusOK)
+	//forge:begin idempotency
+	updateBody := `{"name":"idempotent-update","status":"archived"}`
+	firstUpdate, updateHeaders := send(http.MethodPut, location, token, updateBody, "docker-update", http.StatusOK)
+	replayUpdate, replayUpdateHeaders := send(http.MethodPut, location, token, updateBody, "docker-update", http.StatusOK)
+	if string(firstUpdate) != string(replayUpdate) || replayUpdateHeaders.Get("Idempotency-Replayed") != "true" {
+		t.Fatal("idempotent update retry changed the response")
+	}
+	if updateHeaders.Get("Idempotency-Replayed") != "" {
+		t.Fatal("first idempotent update must not be marked as a replay")
+	}
+	send(http.MethodPut, location, token, `{"name":"conflict"}`, "docker-update", http.StatusConflict)
+	//forge:end idempotency
 	if out, err := compose("stop", "api"); err != nil {
 		t.Fatalf("stop API gracefully: %v\n%s", err, out)
 	}
@@ -183,6 +195,20 @@ func TestDockerAPI(t *testing.T) {
 		t.Fatal("restarted API did not log a development token")
 	}
 	token = tokens[len(tokens)-1][1]
+	//forge:begin idempotency
+	deleteReplay, deleteReplayHeaders := send(http.MethodDelete, location, token, "", "docker-delete", http.StatusNoContent)
+	if len(deleteReplay) != 0 {
+		t.Fatalf("204 must have no body, got %q", deleteReplay)
+	}
+	again, againHeaders := send(http.MethodDelete, location, token, "", "docker-delete", http.StatusNoContent)
+	if againHeaders.Get("Idempotency-Replayed") != "true" || len(again) != 0 {
+		t.Fatal("idempotent delete did not replay the stored 204")
+	}
+	if deleteReplayHeaders.Get("Idempotency-Replayed") != "" {
+		t.Fatal("first idempotent delete must not be marked as a replay")
+	}
+	send(http.MethodDelete, location, token, "", "docker-fresh-delete", http.StatusNotFound)
+	//forge:end idempotency
 	send(http.MethodDelete, location, token, "", "", http.StatusNoContent)
 	send(http.MethodGet, location, "", "", "", http.StatusNotFound)
 }

@@ -22,6 +22,8 @@ type Repository interface {
 	Create(ctx context.Context, in Input) (db.Widget, error)
 	//forge:begin idempotency
 	CreateIdempotent(ctx context.Context, in Input, claim idempotency.Claim) (db.Widget, error)
+	UpdateIdempotent(ctx context.Context, id uuid.UUID, in Input, claim idempotency.Claim) (db.Widget, error)
+	DeleteIdempotent(ctx context.Context, id uuid.UUID, claim idempotency.Claim) error
 	//forge:end idempotency
 	Get(ctx context.Context, id uuid.UUID) (db.Widget, error)
 	List(ctx context.Context, limit, offset int32) ([]db.Widget, int64, error)
@@ -121,17 +123,7 @@ func (r *pgRepository) List(ctx context.Context, limit, offset int32) ([]db.Widg
 func (r *pgRepository) Update(ctx context.Context, id uuid.UUID, in Input) (db.Widget, error) {
 	var updated db.Widget
 	err := database.WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		var txErr error
-		updated, txErr = db.New(tx).UpdateWidget(ctx, id, in.Name, in.Description, in.Status)
-		if txErr != nil {
-			return txErr
-		}
-		//forge:begin outbox
-		if txErr := enqueueWidgetEvent(ctx, tx, "widget.updated", updated); txErr != nil {
-			return txErr
-		}
-		//forge:end outbox
-		return nil
+		return r.update(ctx, tx, id, in, &updated)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return db.Widget{}, ErrNotFound
@@ -142,25 +134,26 @@ func (r *pgRepository) Update(ctx context.Context, id uuid.UUID, in Input) (db.W
 	return updated, nil
 }
 
+// update writes the replace and its event inside tx.
+func (r *pgRepository) update(ctx context.Context, tx pgx.Tx, id uuid.UUID, in Input, updated *db.Widget) error {
+	row, txErr := db.New(tx).UpdateWidget(ctx, id, in.Name, in.Description, in.Status)
+	if txErr != nil {
+		return txErr
+	}
+	//forge:begin outbox
+	if txErr := enqueueWidgetEvent(ctx, tx, "widget.updated", row); txErr != nil {
+		return txErr
+	}
+	//forge:end outbox
+	*updated = row
+	return nil
+}
+
 // Delete removes the widget, and records its deletion event, in one
 // transaction. A missing row rolls back so no event is left behind.
 func (r *pgRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	err := database.WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		rows, txErr := db.New(tx).DeleteWidget(ctx, id)
-		if txErr != nil {
-			return txErr
-		}
-		if rows == 0 {
-			return ErrNotFound
-		}
-		//forge:begin outbox
-		// Only the identity: the row is gone, and a subscriber that needs the
-		// last state has it from the preceding events.
-		if txErr := outbox.Enqueue(ctx, tx, id, "widget.deleted", []byte(`{"id":"`+id.String()+`"}`)); txErr != nil {
-			return txErr
-		}
-		//forge:end outbox
-		return nil
+		return r.delete(ctx, tx, id)
 	})
 	if errors.Is(err, ErrNotFound) {
 		return ErrNotFound
@@ -169,4 +162,21 @@ func (r *pgRepository) Delete(ctx context.Context, id uuid.UUID) error {
 		return fmt.Errorf("delete widget: %w", err)
 	}
 	return nil
+}
+
+// delete writes the removal and its event inside tx. A missing row is an error
+// so no event is left behind.
+func (r *pgRepository) delete(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	rows, txErr := db.New(tx).DeleteWidget(ctx, id)
+	if txErr != nil {
+		return txErr
+	}
+	if rows == 0 {
+		return ErrNotFound
+	}
+	//forge:begin outbox
+	// Only the identity: the row is gone, and a subscriber that needs the
+	// last state has it from the preceding events.
+	return outbox.Enqueue(ctx, tx, id, "widget.deleted", []byte(`{"id":"`+id.String()+`"}`))
+	//forge:end outbox
 }

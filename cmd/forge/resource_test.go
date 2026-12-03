@@ -193,7 +193,7 @@ func TestAddResourcesUpdatesContractAndComposition(t *testing.T) {
 		}
 	}
 	wiring, _ := os.ReadFile("cmd/api/resources.go")
-	for _, method := range []string{"a.order.ListOrders(w, r, params)", "a.category.UpdateCategory(w, r, id)"} {
+	for _, method := range []string{"a.order.ListOrders(w, r, params)", "a.category.UpdateCategory(w, r, id, params)"} {
 		if !strings.Contains(string(wiring), method) {
 			t.Errorf("missing composition %s", method)
 		}

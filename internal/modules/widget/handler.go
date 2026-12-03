@@ -52,7 +52,7 @@ func (h *Handler) ListWidgets(w http.ResponseWriter, r *http.Request, params api
 	httpjson.Write(w, http.StatusOK, out)
 }
 
-func (h *Handler) CreateWidget(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) CreateWidget(w http.ResponseWriter, r *http.Request, params api.CreateWidgetParams) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		httpjson.BodyError(w, r, err, "cannot read request body")
@@ -67,7 +67,7 @@ func (h *Handler) CreateWidget(w http.ResponseWriter, r *http.Request) {
 	in := inputFromAPI(input)
 
 	//forge:begin idempotency
-	if key := r.Header.Get("Idempotency-Key"); h.idempotency != nil && key != "" {
+	if key := idempotencyKey(params.IdempotencyKey); h.idempotency != nil && key != "" {
 		h.createIdempotent(w, r, actor, in, body, key)
 		return
 	}
@@ -79,6 +79,18 @@ func (h *Handler) CreateWidget(w http.ResponseWriter, r *http.Request) {
 	}
 	writeCreated(w, created)
 }
+
+//forge:begin idempotency
+
+// idempotencyKey flattens the optional generated header parameter.
+func idempotencyKey(param *api.IdempotencyKey) string {
+	if param == nil {
+		return ""
+	}
+	return *param
+}
+
+//forge:end idempotency
 
 func writeCreated(w http.ResponseWriter, created db.Widget) {
 	w.Header().Set("Location", "/v1/widgets/"+created.ID.String())
@@ -94,16 +106,30 @@ func (h *Handler) GetWidget(w http.ResponseWriter, r *http.Request, id api.Widge
 	httpjson.Write(w, http.StatusOK, toAPIWidget(found))
 }
 
-func (h *Handler) UpdateWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID) {
-	var input api.WidgetInput
-	// The router's SingleJSONDocument middleware has already rejected bodies
-	// with trailing data after the JSON document.
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+func (h *Handler) UpdateWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID, params api.UpdateWidgetParams) {
+	// Read the whole body so an idempotent retry can fingerprint the exact
+	// bytes the client sent. SingleJSONDocument has already rejected trailing
+	// data after the JSON document.
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		httpjson.BodyError(w, r, err, "invalid JSON body")
 		return
 	}
+	var input api.WidgetInput
+	if err := json.Unmarshal(body, &input); err != nil {
+		problem.Status(w, r, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
 	actor, _ := auth.PrincipalFrom(r.Context())
-	updated, err := h.service.Update(r.Context(), actor, id, inputFromAPI(input))
+	in := inputFromAPI(input)
+
+	//forge:begin idempotency
+	if key := idempotencyKey(params.IdempotencyKey); h.idempotency != nil && key != "" {
+		h.updateIdempotent(w, r, id, actor, in, body, key)
+		return
+	}
+	//forge:end idempotency
+	updated, err := h.service.Update(r.Context(), actor, id, in)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -111,8 +137,15 @@ func (h *Handler) UpdateWidget(w http.ResponseWriter, r *http.Request, id api.Wi
 	httpjson.Write(w, http.StatusOK, toAPIWidget(updated))
 }
 
-func (h *Handler) DeleteWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID) {
+func (h *Handler) DeleteWidget(w http.ResponseWriter, r *http.Request, id api.WidgetID, params api.DeleteWidgetParams) {
 	actor, _ := auth.PrincipalFrom(r.Context())
+
+	//forge:begin idempotency
+	if key := idempotencyKey(params.IdempotencyKey); h.idempotency != nil && key != "" {
+		h.deleteIdempotent(w, r, id, actor, key)
+		return
+	}
+	//forge:end idempotency
 	if err := h.service.Delete(r.Context(), actor, id); err != nil {
 		h.writeError(w, r, err)
 		return

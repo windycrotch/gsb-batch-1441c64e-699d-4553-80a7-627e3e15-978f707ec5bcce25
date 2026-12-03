@@ -84,6 +84,9 @@ type WidgetList struct {
 // WidgetStatus defines model for WidgetStatus.
 type WidgetStatus string
 
+// IdempotencyKey defines model for IdempotencyKey.
+type IdempotencyKey = string
+
 // Limit defines model for Limit.
 type Limit = int32
 
@@ -102,6 +105,24 @@ type ListWidgetsParams struct {
 	Offset *Offset `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
+// CreateWidgetParams defines parameters for CreateWidget.
+type CreateWidgetParams struct {
+	// IdempotencyKey Client-chosen key making the write safe to retry. A repeated key with the same request body replays the original response; a different body with the same key is a 409. Keys are scoped to the authenticated caller.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
+// DeleteWidgetParams defines parameters for DeleteWidget.
+type DeleteWidgetParams struct {
+	// IdempotencyKey Client-chosen key making the write safe to retry. A repeated key with the same request body replays the original response; a different body with the same key is a 409. Keys are scoped to the authenticated caller.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
+// UpdateWidgetParams defines parameters for UpdateWidget.
+type UpdateWidgetParams struct {
+	// IdempotencyKey Client-chosen key making the write safe to retry. A repeated key with the same request body replays the original response; a different body with the same key is a 409. Keys are scoped to the authenticated caller.
+	IdempotencyKey *IdempotencyKey `json:"Idempotency-Key,omitempty"`
+}
+
 // CreateWidgetJSONRequestBody defines body for CreateWidget for application/json ContentType.
 type CreateWidgetJSONRequestBody = WidgetInput
 
@@ -115,16 +136,16 @@ type ServerInterface interface {
 	ListWidgets(w http.ResponseWriter, r *http.Request, params ListWidgetsParams)
 	// CreateWidget Create a widget
 	// (POST /v1/widgets)
-	CreateWidget(w http.ResponseWriter, r *http.Request)
+	CreateWidget(w http.ResponseWriter, r *http.Request, params CreateWidgetParams)
 	// DeleteWidget Delete a widget
 	// (DELETE /v1/widgets/{id})
-	DeleteWidget(w http.ResponseWriter, r *http.Request, id WidgetID)
+	DeleteWidget(w http.ResponseWriter, r *http.Request, id WidgetID, params DeleteWidgetParams)
 	// GetWidget Get a widget by ID
 	// (GET /v1/widgets/{id})
 	GetWidget(w http.ResponseWriter, r *http.Request, id WidgetID)
 	// UpdateWidget Replace a widget
 	// (PUT /v1/widgets/{id})
-	UpdateWidget(w http.ResponseWriter, r *http.Request, id WidgetID)
+	UpdateWidget(w http.ResponseWriter, r *http.Request, id WidgetID, params UpdateWidgetParams)
 }
 
 // Unimplemented server implementation that returns http.StatusNotImplemented for each endpoint.
@@ -139,13 +160,13 @@ func (_ Unimplemented) ListWidgets(w http.ResponseWriter, r *http.Request, param
 
 // CreateWidget Create a widget
 // (POST /v1/widgets)
-func (_ Unimplemented) CreateWidget(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) CreateWidget(w http.ResponseWriter, r *http.Request, params CreateWidgetParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
 // DeleteWidget Delete a widget
 // (DELETE /v1/widgets/{id})
-func (_ Unimplemented) DeleteWidget(w http.ResponseWriter, r *http.Request, id WidgetID) {
+func (_ Unimplemented) DeleteWidget(w http.ResponseWriter, r *http.Request, id WidgetID, params DeleteWidgetParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -157,7 +178,7 @@ func (_ Unimplemented) GetWidget(w http.ResponseWriter, r *http.Request, id Widg
 
 // UpdateWidget Replace a widget
 // (PUT /v1/widgets/{id})
-func (_ Unimplemented) UpdateWidget(w http.ResponseWriter, r *http.Request, id WidgetID) {
+func (_ Unimplemented) UpdateWidget(w http.ResponseWriter, r *http.Request, id WidgetID, params UpdateWidgetParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -219,8 +240,35 @@ func (siw *ServerInterfaceWrapper) ListWidgets(w http.ResponseWriter, r *http.Re
 // CreateWidget operation middleware
 func (siw *ServerInterfaceWrapper) CreateWidget(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateWidgetParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.CreateWidget(w, r)
+		siw.Handler.CreateWidget(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -245,8 +293,32 @@ func (siw *ServerInterfaceWrapper) DeleteWidget(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params DeleteWidgetParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.DeleteWidget(w, r, id)
+		siw.Handler.DeleteWidget(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -297,8 +369,32 @@ func (siw *ServerInterfaceWrapper) UpdateWidget(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params UpdateWidgetParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.UpdateWidget(w, r, id)
+		siw.Handler.UpdateWidget(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -445,33 +541,36 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"Dba3l9v/DQA=",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,
