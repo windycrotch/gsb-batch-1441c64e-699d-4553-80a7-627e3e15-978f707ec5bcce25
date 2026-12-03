@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // CanonicalJob is the normalised output schema for a single job listing.
@@ -30,20 +32,29 @@ type CanonicalJob struct {
 
 // Normaliser maps raw API response JSON to canonical job records.
 type Normaliser struct {
+	log *zap.Logger
 	// Future: LLM client for complex/unknown schemas
 }
 
 // NewNormaliser creates a new Normaliser.
-func NewNormaliser() *Normaliser {
-	return &Normaliser{}
+func NewNormaliser(log *zap.Logger) *Normaliser {
+	return &Normaliser{log: log}
 }
 
 // Normalise converts a raw job API response envelope to canonical job records.
+// Records that cannot be mapped are skipped with a warning log; they never
+// reach the writer and do not affect the other records in the batch.
 func (n *Normaliser) Normalise(ctx context.Context, envelope RawJobEnvelope) ([]CanonicalJob, error) {
 	// Try to parse the raw JSON as an array or object with a jobs array
 	var rawData interface{}
 	if err := json.Unmarshal(envelope.RawJSON, &rawData); err != nil {
 		return nil, fmt.Errorf("normalise: parse raw json: %w", err)
+	}
+	// Some producers emit the payload as a JSON-encoded string; unwrap it.
+	if s, ok := rawData.(string); ok {
+		if err := json.Unmarshal([]byte(s), &rawData); err != nil {
+			return nil, fmt.Errorf("normalise: parse double-encoded raw json: %w", err)
+		}
 	}
 
 	// Extract the array of job objects
@@ -56,7 +67,12 @@ func (n *Normaliser) Normalise(ctx context.Context, envelope RawJobEnvelope) ([]
 	for _, rawJob := range jobsArray {
 		job, err := mapJob(rawJob, envelope.CompanyID)
 		if err != nil {
-			continue // skip unmappable records
+			n.log.Warn("skipping unmappable job record",
+				zap.String("domain", envelope.Domain),
+				zap.String("source_endpoint", envelope.SourceEndpoint),
+				zap.Error(err),
+			)
+			continue // skip unmappable records — the rest of the batch still lands
 		}
 		rawBytes, _ := json.Marshal(rawJob)
 		job.RawJSON = rawBytes

@@ -26,10 +26,14 @@ impl Emitter {
 
     /// Emit raw job JSON to jobs.raw topic.
     /// Key = domain for partition locality.
-    pub async fn emit_jobs_raw(&self, domain: &str, company_id: &Uuid, raw_json: String) -> Result<()> {
+    /// `source_endpoint` is the data_sources.endpoint_url the payload was
+    /// captured from — the normalisation service resolves it to a source_id
+    /// and refuses to write jobs it cannot attribute to a source.
+    pub async fn emit_jobs_raw(&self, domain: &str, company_id: &Uuid, source_endpoint: &str, raw_json: String) -> Result<()> {
         let envelope = serde_json::json!({
             "domain": domain,
             "company_id": company_id,
+            "source_endpoint": source_endpoint,
             "raw_json": raw_json,
             "captured_at": chrono::Utc::now().to_rfc3339(),
         });

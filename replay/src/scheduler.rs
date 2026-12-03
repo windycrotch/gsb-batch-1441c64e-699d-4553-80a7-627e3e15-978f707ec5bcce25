@@ -73,7 +73,10 @@ impl Scheduler {
 
                     match replayer.replay(&target).await {
                         Ok(raw_json) => {
-                            if let Err(e) = emitter.emit_jobs_raw(&target.domain, &target.company_id, raw_json).await {
+                            let endpoint = target.api_url.clone().unwrap_or_default();
+                            if endpoint.is_empty() {
+                                warn!(domain = %target.domain, "Replay target has no api_url; skipping jobs.raw emit");
+                            } else if let Err(e) = emitter.emit_jobs_raw(&target.domain, &target.company_id, &endpoint, raw_json).await {
                                 warn!(domain = %target.domain, error = %e, "Failed to emit jobs.raw");
                             }
                             if let Err(e) = update_last_replayed(&db, &target.id).await {

@@ -44,7 +44,7 @@ func main() {
 	}
 	defer consumer.Close()
 
-	n := normalise.NewNormaliser()
+	n := normalise.NewNormaliser(log)
 	w := normalise.NewWriter(dbClient, log)
 	svc := normalise.NewConsumer(consumer, n, w, log)
 
