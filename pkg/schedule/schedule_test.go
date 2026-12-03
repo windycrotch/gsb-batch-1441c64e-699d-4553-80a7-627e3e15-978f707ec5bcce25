@@ -217,3 +217,40 @@ func TestProperty_Skip(t *testing.T) {
         }
     }
 }
+
+func TestClipToWindow(t *testing.T) {
+    from, to := at(100), at(200)
+    // an entry that starts before and ends after the whole window is cut into two: its head and its tail
+    movie := content("m", 0, 400, 0)
+    got := ClipToWindow([]Entry{movie}, from, to)
+    if len(got) != 2 || !got[0].Start.Equal(at(0)) || got[0].DurationS != 100 ||
+        !got[1].Start.Equal(to) || got[1].DurationS != 200 || got[1].OffsetS != 200 {
+        t.Fatalf("a movie across the whole window: %+v", got)
+    }
+    // one that starts inside the window and runs past its end keeps only its tail
+    got = ClipToWindow([]Entry{content("m", 150, 100, 0)}, from, to)
+    if len(got) != 1 || !got[0].Start.Equal(to) || got[0].DurationS != 50 || got[0].OffsetS != 50 {
+        t.Fatalf("a tail past the end: %+v", got)
+    }
+    // one that starts before and ends inside keeps only its head
+    got = ClipToWindow([]Entry{content("m", 0, 150, 0)}, from, to)
+    if len(got) != 1 || !got[0].Start.Equal(at(0)) || got[0].DurationS != 100 { t.Fatalf("a head before the start: %+v", got) }
+    // entries that only touch the window are not clipped: an end at `from` and a start at `to` lie outside it
+    if got := ClipToWindow([]Entry{content("a", 90, 10, 0), content("b", 200, 10, 0)}, from, to); len(got) != 0 {
+        t.Fatalf("touching entries must be left alone: %+v", got)
+    }
+    // the offset of the tail counts from the start of the source
+    got = ClipToWindow([]Entry{content("m", 0, 400, 30)}, from, to)
+    // the tail starts 200 s into a source that began at offset 30, so its own offset is 230
+    if got[0].OffsetS != 30 || got[1].OffsetS != 230 { t.Fatalf("offsets: %+v", got) }
+}
+
+func TestCheckTimeline_WhereverTheEntriesStart(t *testing.T) {
+    // entries anywhere in time are fine as long as they do not overlap and are valid
+    if _, err := CheckTimeline([]Entry{content("a", 300, 10, 0), content("b", 0, 10, 0)}); err != nil { t.Fatalf("two entries in order: %v", err) }
+    // an overlap is refused wherever it is
+    var p *Problem
+    if _, err := CheckTimeline([]Entry{content("a", 0, 10, 0), content("b", 5, 10, 0)}); !errors.As(err, &p) || !strings.Contains(p.Error(), "overlaps") {
+        t.Fatalf("an overlap: %v", err)
+    }
+}

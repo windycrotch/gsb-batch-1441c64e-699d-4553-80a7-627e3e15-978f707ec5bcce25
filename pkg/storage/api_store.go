@@ -144,15 +144,35 @@ func (r Reader) Horizon() (time.Time, error) {
 }
 
 // Change is what an edit decides: replace the entries that start in [From,To) with Entries.
+// With Overlap set, everything that overlaps [From,To) is removed instead: the entries that straddle a boundary are
+// taken as well, and Entries holds the cut parts of them that stay.
 type Change struct {
     From, To time.Time
     Entries  []models.TimelineEntry
+    Overlap  bool
     Response func(version int64) []byte // the answer to keep for an idempotent repeat
+}
+
+// ReplayOf answers a request that was applied before with the same Idempotency-Key and the same body, without taking
+// the lock of the channel. It is looked at before the request is validated, so that a repeat still returns the first
+// answer when the passage of time alone would now make the request invalid (a cue time that has gone by, say).
+// A key used with another body is ErrIdempotencyConflict, as in EditSchedule. found is false when the key is new.
+func (p *Postgres) ReplayOf(ctx context.Context, channelID, idemKey, bodyHash string) (res ApplyResult, found bool, err error) {
+    if idemKey == "" { return ApplyResult{}, false, nil }
+    var hash, resp string
+    var v int64
+    err = p.pool.QueryRow(ctx, `SELECT body_hash, version, response FROM idempotency WHERE channel_id=$1 AND key=$2`, channelID, idemKey).Scan(&hash, &v, &resp)
+    if errors.Is(err, pgx.ErrNoRows) { return ApplyResult{}, false, nil }
+    if err != nil { return ApplyResult{}, false, err }
+    if hash != bodyHash { return ApplyResult{}, false, ErrIdempotencyConflict }
+    return ApplyResult{Version: v, Replayed: true, Response: []byte(resp)}, true, nil
 }
 
 // EditSchedule reads, decides and writes under one lock of the channel row: edits of one channel run one after the other,
 // so a command never works on a schedule that another one is changing, and a version check cannot be raced.
 // A repeat of an earlier request (same IdemKey and BodyHash) is answered with the stored answer and changes nothing.
+// The answer that is written for the request is built once, inside the transaction, and is also returned for a request
+// that was just applied: a replay then carries exactly the bytes of the first answer.
 func (p *Postgres) EditSchedule(ctx context.Context, channelID string, ifMatch *int64, idemKey, bodyHash string, decide func(Reader) (Change, error)) (ApplyResult, error) {
     tx, err := p.pool.Begin(ctx)
     if err != nil { return ApplyResult{}, err }
@@ -160,29 +180,41 @@ func (p *Postgres) EditSchedule(ctx context.Context, channelID string, ifMatch *
     var version int64
     if err := tx.QueryRow(ctx, `SELECT schedule_version FROM channel WHERE id=$1 FOR UPDATE`, channelID).Scan(&version); err != nil { return ApplyResult{}, mapErr(err) }
     if idemKey != "" {
-        var hash string
+        var hash, resp string
         var v int64
-        var resp []byte
         err := tx.QueryRow(ctx, `SELECT body_hash, version, response FROM idempotency WHERE channel_id=$1 AND key=$2`, channelID, idemKey).Scan(&hash, &v, &resp)
         if err == nil {
             if hash != bodyHash { return ApplyResult{}, ErrIdempotencyConflict }
-            return ApplyResult{Version: v, Replayed: true, Response: resp}, nil
+            return ApplyResult{Version: v, Replayed: true, Response: []byte(resp)}, nil
         }
         if !errors.Is(err, pgx.ErrNoRows) { return ApplyResult{}, err }
     }
     if ifMatch != nil && *ifMatch != version { return ApplyResult{}, VersionMismatch{Current: version} }
     ch, err := decide(Reader{tx: tx, ctx: ctx, channelID: channelID, Version: version})
     if err != nil { return ApplyResult{}, err }
-    newVersion, err := replaceInTx(ctx, tx, channelID, ch.From, ch.To, ch.Entries)
+    newVersion, err := replaceInTx(ctx, tx, channelID, ch.From, ch.To, ch.Entries, ch.Overlap)
     if err != nil { return ApplyResult{}, mapErr(err) }
+    resp := []byte("{}")
+    if ch.Response != nil { resp = ch.Response(newVersion) }
     if idemKey != "" {
-        resp := []byte("{}")
-        if ch.Response != nil { resp = ch.Response(newVersion) }
-        if _, err := tx.Exec(ctx, `INSERT INTO idempotency(channel_id,key,body_hash,version,response) VALUES($1,$2,$3,$4,$5)`, channelID, idemKey, bodyHash, newVersion, resp); err != nil { return ApplyResult{}, err }
+        if _, err := tx.Exec(ctx, `INSERT INTO idempotency(channel_id,key,body_hash,version,response) VALUES($1,$2,$3,$4,$5::text)`, channelID, idemKey, bodyHash, newVersion, string(resp)); err != nil { return ApplyResult{}, err }
         _, _ = tx.Exec(ctx, `DELETE FROM idempotency WHERE created_at < now() - interval '24 hours'`)
     }
     if err := tx.Commit(ctx); err != nil { return ApplyResult{}, err }
-    return ApplyResult{Version: newVersion}, nil
+    return ApplyResult{Version: newVersion, Response: resp}, nil
+}
+
+// Preview runs decide exactly as EditSchedule does — under the same lock of the channel row and the same If-Match
+// check — and then rolls back: a dry run looks at the schedule no concurrent edit is changing and writes nothing.
+func (p *Postgres) Preview(ctx context.Context, channelID string, ifMatch *int64, decide func(Reader) (Change, error)) (int64, error) {
+    tx, err := p.pool.Begin(ctx)
+    if err != nil { return 0, err }
+    defer func() { _ = tx.Rollback(ctx) }()
+    var version int64
+    if err := tx.QueryRow(ctx, `SELECT schedule_version FROM channel WHERE id=$1 FOR UPDATE`, channelID).Scan(&version); err != nil { return 0, mapErr(err) }
+    if ifMatch != nil && *ifMatch != version { return 0, VersionMismatch{Current: version} }
+    if _, err := decide(Reader{tx: tx, ctx: ctx, channelID: channelID, Version: version}); err != nil { return 0, err }
+    return version, nil
 }
 
 // ApplySchedule replaces a window of the schedule under conditions.

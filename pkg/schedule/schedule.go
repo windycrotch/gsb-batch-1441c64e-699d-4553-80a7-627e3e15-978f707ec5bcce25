@@ -36,9 +36,21 @@ func Validate(entries []Entry, from, to time.Time) ([]Entry, error) {
     return CheckEntries(entries, from, to)
 }
 
-// CheckEntries is Validate without the limit on the length of the window: the entries produced by an edit of the schedule
-// may reach far into the future.
+// CheckEntries checks entries that are to fill the window [from,to): they are sorted, do not overlap, start inside
+// the window and are valid entries themselves.
 func CheckEntries(entries []Entry, from, to time.Time) ([]Entry, error) {
+    out, err := CheckTimeline(entries)
+    if err != nil { return nil, err }
+    for i, e := range out {
+        if e.Start.Before(from) || !e.Start.Before(to) { return nil, bad(fmt.Sprintf("entries[%d]", i)+".start", "is outside the window") }
+    }
+    return out, nil
+}
+
+// CheckTimeline checks entries wherever they start: it sorts them and checks the type, the length, the whole second of
+// the start and that no entry overlaps the one before it. It is what a write into the schedule must satisfy after the
+// edit is merged with what was already there.
+func CheckTimeline(entries []Entry) ([]Entry, error) {
     if len(entries) > MaxEntries { return nil, bad("entries", "more than %d entries", MaxEntries) }
     out := append([]Entry(nil), entries...)
     sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
@@ -54,7 +66,6 @@ func CheckEntries(entries []Entry, from, to time.Time) ([]Entry, error) {
         if e.DurationS <= 0 { return nil, bad(f+".duration", "must be positive") }
         if e.OffsetS < 0 { return nil, bad(f+".offset_s", "must not be negative") }
         if e.Start.Nanosecond() != 0 { return nil, bad(f+".start", "must be a whole second") }
-        if e.Start.Before(from) || !e.Start.Before(to) { return nil, bad(f+".start", "is outside the window") }
         if i > 0 {
             prevEnd := out[i-1].Start.Add(time.Duration(out[i-1].DurationS) * time.Second)
             if e.Start.Before(prevEnd) { return nil, bad(f, "overlaps the entry before it (it ends at %s)", prevEnd.Format(time.RFC3339)) }
@@ -64,6 +75,30 @@ func CheckEntries(entries []Entry, from, to time.Time) ([]Entry, error) {
 }
 
 func endOf(e Entry) time.Time { return e.Start.Add(time.Duration(e.DurationS) * time.Second) }
+
+// ClipToWindow returns the parts of entries that lie outside [from,to). An entry that straddles a boundary is cut there;
+// what is inside the window goes and what is outside stays, so that replacing the window does not lose the tail of a
+// movie that runs past it. The entries must be those that overlap [from,to); anything else is not touched.
+func ClipToWindow(entries []Entry, from, to time.Time) []Entry {
+    var out []Entry
+    for _, e := range entries {
+        if !e.Start.Before(to) || !endOf(e).After(from) { continue } // not overlapping the window
+        if e.Start.Before(from) {
+            a := e
+            a.DurationS = int(from.Sub(e.Start) / time.Second)
+            if a.DurationS > 0 { out = append(out, a) }
+        }
+        if end := endOf(e); end.After(to) {
+            b := e
+            b.Start = to
+            b.DurationS = int(end.Sub(to) / time.Second)
+            // the tail of a source goes on from where it would have been at `to`
+            b.OffsetS = e.OffsetS + int(to.Sub(e.Start)/time.Second)
+            if b.DurationS > 0 { out = append(out, b) }
+        }
+    }
+    return out
+}
 
 // Edit says: replace everything that starts in [From,To) with Entries.
 type Edit struct {

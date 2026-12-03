@@ -128,3 +128,50 @@ func TestChannelPagination(t *testing.T) {
     second, err := pg.ListChannelsPage(ctx, first[1].ID, 2)
     if err != nil || len(second) < 1 || second[0].ID != "pg_c" { t.Fatalf("%v %+v", err, second) }
 }
+
+func TestEditSchedule_OverlapChangeRemovesStraddlingEntries(t *testing.T) {
+    pg := connect(t)
+    freshChannel(t, pg, "ap5")
+    ctx := context.Background()
+    now := time.Now().UTC().Truncate(time.Second)
+    movie := models.TimelineEntry{Type: "slate", Start: now, DurationS: 400}
+    if _, err := pg.ApplySchedule(ctx, ApplyRequest{ChannelID: "ap5", From: now, To: now.Add(time.Hour), Entries: []models.TimelineEntry{movie}}); err != nil { t.Fatal(err) }
+    // replace a window inside the movie; the edit keeps the head and the tail as entries of their own
+    res, err := pg.EditSchedule(ctx, "ap5", nil, "", "", func(rd Reader) (Change, error) {
+        from, to := now.Add(100*time.Second), now.Add(120*time.Second)
+        return Change{From: from, To: to, Overlap: true, Entries: []models.TimelineEntry{
+            {Type: "slate", Start: now, DurationS: 100},
+            {Type: "slate", Start: from, DurationS: 10},
+            {Type: "slate", Start: to, DurationS: 400 - 120, OffsetS: 120},
+        }}, nil
+    })
+    if err != nil { t.Fatal(err) }
+    if res.Version != 2 { t.Fatalf("version %d", res.Version) }
+    got, err := pg.GetTimelineRange(ctx, "ap5", now, now.Add(time.Hour))
+    if err != nil { t.Fatal(err) }
+    // the old movie is gone from the window (it overlapped it) and what remains are the three parts
+    if len(got) != 3 || got[0].DurationS != 100 || got[1].Start != now.Add(100*time.Second) || got[2].Start != now.Add(120*time.Second) {
+        t.Fatalf("%+v", got)
+    }
+}
+
+func TestEditSchedule_ReplayReturnsTheStoredBytes(t *testing.T) {
+    pg := connect(t)
+    freshChannel(t, pg, "ap6")
+    ctx := context.Background()
+    now := time.Now().UTC().Truncate(time.Second)
+    want := []byte(`{"version":1,"note":"the first answer"}`)
+    res, err := pg.ApplySchedule(ctx, ApplyRequest{ChannelID: "ap6", From: now, To: now.Add(time.Minute),
+        Entries: []models.TimelineEntry{entry(now, 10)}, IdemKey: "r1", BodyHash: "h1",
+        Response: func(int64) []byte { return want }})
+    if err != nil { t.Fatal(err) }
+    if string(res.Response) != string(want) { t.Fatalf("the first answer is not the one that was stored: %s", res.Response) }
+    replay, err := pg.ApplySchedule(ctx, ApplyRequest{ChannelID: "ap6", From: now, To: now.Add(time.Minute),
+        Entries: []models.TimelineEntry{entry(now, 10)}, IdemKey: "r1", BodyHash: "h1"})
+    if err != nil { t.Fatal(err) }
+    if !replay.Replayed || string(replay.Response) != string(want) { t.Fatalf("the replay differs: %+v", replay) }
+    // and a key seen from outside the lock is answered the same
+    got, found, err := pg.ReplayOf(ctx, "ap6", "r1", "h1")
+    if err != nil || !found || string(got.Response) != string(want) { t.Fatalf("ReplayOf: %+v %v %v", got, found, err) }
+    if _, _, err := pg.ReplayOf(ctx, "ap6", "r1", "other"); !errors.Is(err, ErrIdempotencyConflict) { t.Fatalf("another body: %v", err) }
+}

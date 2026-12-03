@@ -9,6 +9,7 @@ import (
     "github.com/jackc/pgx/v5/pgxpool"
     "github.com/jackc/pgx/v5"
     "github.com/jackc/pgx/v5/pgconn"
+    "github.com/jackc/pgx/v5/pgtype"
 
     "ftvx/pkg/models"
 )
@@ -18,7 +19,16 @@ type Postgres struct {
 }
 
 func ConnectPostgres(ctx context.Context, dsn string) (*Postgres, error) {
-    pool, err := pgxpool.New(ctx, dsn)
+    cfg, err := pgxpool.ParseConfig(dsn)
+    if err != nil { return nil, err }
+    // Read every timestamptz back in UTC. pgx would otherwise hand back the time in the process's local zone, so the
+    // same schedule would be written with a different offset (and look different byte for byte) on another server.
+    cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
+        c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,
+            Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
+        return nil
+    }
+    pool, err := pgxpool.NewWithConfig(ctx, cfg)
     if err != nil { return nil, err }
     p := &Postgres{pool: pool}
     if err := p.migrate(ctx); err != nil { pool.Close(); return nil, err }
@@ -93,6 +103,9 @@ CREATE TABLE IF NOT EXISTS idempotency (
   PRIMARY KEY (channel_id, key)
 );
 CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency(created_at);
+`, `
+-- the answer of an idempotent request is kept byte for byte: a replay has to return exactly the first answer
+ALTER TABLE idempotency ALTER COLUMN response TYPE text USING response::text;
 `}
 
 const migrationLockID = 727274
@@ -218,13 +231,16 @@ func (p *Postgres) ReplaceTimelineRange(ctx context.Context, channelID string, f
     tx, err := p.pool.Begin(ctx)
     if err != nil { return err }
     defer func() { _ = tx.Rollback(ctx) }()
-    if _, err := replaceInTx(ctx, tx, channelID, from, to, entries); err != nil { return err }
+    if _, err := replaceInTx(ctx, tx, channelID, from, to, entries, false); err != nil { return err }
     return tx.Commit(ctx)
 }
 
 // replaceInTx replaces the range and raises the schedule version; it returns the new version.
-func replaceInTx(ctx context.Context, tx pgx.Tx, channelID string, from, to time.Time, entries []models.TimelineEntry) (int64, error) {
-    if _, err := tx.Exec(ctx, `DELETE FROM timeline_entry WHERE channel_id=$1 AND start_at >= $2 AND start_at < $3`, channelID, from, to); err != nil { return 0, err }
+// It deletes the entries that start in [from,to) or, with overlap set, all those that overlap it.
+func replaceInTx(ctx context.Context, tx pgx.Tx, channelID string, from, to time.Time, entries []models.TimelineEntry, overlap bool) (int64, error) {
+    if overlap {
+        if _, err := tx.Exec(ctx, `DELETE FROM timeline_entry WHERE channel_id=$1 AND start_at < $3 AND start_at + make_interval(secs => duration_s) > $2`, channelID, from, to); err != nil { return 0, err }
+    } else if _, err := tx.Exec(ctx, `DELETE FROM timeline_entry WHERE channel_id=$1 AND start_at >= $2 AND start_at < $3`, channelID, from, to); err != nil { return 0, err }
     batch := &pgx.Batch{}
     for _, e := range entries {
         batch.Queue(`INSERT INTO timeline_entry(channel_id,start_at,type,asset_id,uri,duration_s,category,scte35,offset_s) VALUES($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9)`,

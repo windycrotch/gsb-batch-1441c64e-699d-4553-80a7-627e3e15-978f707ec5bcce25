@@ -325,6 +325,16 @@ func (s *server) replaceSchedule(w http.ResponseWriter, r *http.Request) {
     if err != nil { s.fail(w, err); return }
     key, err := idemKey(r)
     if err != nil { s.fail(w, err); return }
+    // A repeat is answered with the first answer before anything else is looked at. Its version is not the one the
+    // caller's If-Match names — the first request moved it — and yet a repeat is a repeat, not a conflict. And an
+    // asset the first answer was built with may have gone since; that must not turn a retry into a refusal.
+    hash := bodyHash(ch.ID, "replace", body)
+    if res, found, err := s.st.ReplayOf(r.Context(), ch.ID, key, hash); err != nil {
+        s.fail(w, err); return
+    } else if found {
+        s.answerApply(w, res)
+        return
+    }
 
     entries := make([]models.TimelineEntry, len(in.Entries))
     for i, e := range in.Entries { entries[i] = e.model() }
@@ -336,29 +346,53 @@ func (s *server) replaceSchedule(w http.ResponseWriter, r *http.Request) {
         httpx.WriteProblem(w, 422, "Unprocessable", "these assets are not registered: "+strings.Join(bad, ", "))
         return
     }
+    // The replace removes everything that overlaps the window. An entry that runs into the window from before it or
+    // past its end is cut at the window edge and keeps its outside part, so a window can be replaced inside a movie
+    // without the movie overlapping the new entries or losing its tail.
+    apply := func(rd storage.Reader) (storage.Change, error) {
+        from, to := in.Window.From.UTC(), in.Window.To.UTC()
+        maxEnd := to
+        for _, e := range entries {
+            if end := e.Start.Add(time.Duration(e.DurationS) * time.Second); end.After(maxEnd) { maxEnd = end }
+        }
+        // everything from the window to the farthest second the new entries reach: what straddles the window, and what
+        // they may run into after it
+        existing, err := rd.Range(from, maxEnd.Add(time.Second))
+        if err != nil { return storage.Change{}, err }
+        outside := schedule.ClipToWindow(existing, from, to)
+        var later []models.TimelineEntry
+        for _, e := range existing { if !e.Start.Before(to) { later = append(later, e) } }
+        written := append(append([]models.TimelineEntry(nil), outside...), entries...)
+        // the new entries must not overlap what stays after the window either; CheckTimeline sorts a fresh list, so
+        // the later entries are only checked, never written
+        check := append(append([]models.TimelineEntry(nil), written...), later...)
+        if _, err := schedule.CheckTimeline(check); err != nil { return storage.Change{}, err }
+        return storage.Change{From: from, To: to, Entries: written, Overlap: true,
+            Response: func(v int64) []byte { b, _ := json.Marshal(map[string]any{"replaced": len(entries), "version": v, "warnings": []string{}}); return b }}, nil
+    }
+
     if r.URL.Query().Get("dry_run") == "true" {
-        httpx.WriteJSON(w, 200, map[string]any{"valid": true, "entries": len(entries), "version": ch.ScheduleVersion, "dry_run": true})
+        // a dry run checks exactly what the real request would do — the If-Match too — under the lock, and writes
+        // nothing; it is not a request that a key can make idempotent
+        v, err := s.st.Preview(r.Context(), ch.ID, ifMatch, apply)
+        if err != nil { s.fail(w, err); return }
+        httpx.WriteJSON(w, 200, map[string]any{"valid": true, "entries": len(entries), "version": v, "dry_run": true})
         return
     }
-    res, err := s.st.ApplySchedule(r.Context(), storage.ApplyRequest{
-        ChannelID: ch.ID, From: in.Window.From.UTC(), To: in.Window.To.UTC(), Entries: entries,
-        IfMatch: ifMatch, IdemKey: key, BodyHash: bodyHash(ch.ID, "replace", body),
-        Response: func(v int64) []byte { b, _ := json.Marshal(map[string]any{"replaced": len(entries), "version": v, "warnings": []string{}}); return b },
-    })
+    // a repeat was already answered above
+    res, err := s.st.EditSchedule(r.Context(), ch.ID, ifMatch, key, hash, apply)
     if err != nil { s.fail(w, err); return }
-    s.answerApply(w, res, len(entries))
+    s.answerApply(w, res)
 }
 
-func (s *server) answerApply(w http.ResponseWriter, res storage.ApplyResult, n int) {
+// answerApply writes the answer that was built inside the transaction: a replay carries exactly the bytes of the first
+// answer, and the version it reports is the one the schedule had when it was first applied.
+func (s *server) answerApply(w http.ResponseWriter, res storage.ApplyResult) {
     w.Header().Set("ETag", etag(res.Version))
-    if res.Replayed {
-        w.Header().Set("Idempotent-Replay", "true")
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        _, _ = w.Write(res.Response)
-        return
-    }
-    httpx.WriteJSON(w, 200, map[string]any{"replaced": n, "version": res.Version, "warnings": []string{}})
+    if res.Replayed { w.Header().Set("Idempotent-Replay", "true") }
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(200)
+    _, _ = w.Write(res.Response)
 }
 
 func (s *server) unknownAssets(ctx context.Context, entries []models.TimelineEntry) ([]string, error) {

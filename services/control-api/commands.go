@@ -11,7 +11,6 @@ import (
 
     "github.com/go-chi/chi/v5"
 
-    "ftvx/pkg/httpx"
     "ftvx/pkg/models"
     "ftvx/pkg/schedule"
     "ftvx/pkg/scte35"
@@ -42,18 +41,27 @@ func (s *server) command(w http.ResponseWriter, r *http.Request) {
     if err := decodeStrict(body, &in); err != nil { s.fail(w, err); return }
     key, err := idemKey(r)
     if err != nil { s.fail(w, err); return }
-    res, err := s.runCommand(r.Context(), ch, in, key, bodyHash(ch.ID, "command", body))
-    if err != nil { s.fail(w, err); return }
-    if res.replayed {
-        w.Header().Set("ETag", etag(res.version))
-        w.Header().Set("Idempotent-Replay", "true")
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        _, _ = w.Write(res.stored)
+    // A repeat is answered before anything else is looked at: a cue time that has gone by since must not turn a retry
+    // into a refusal. Only an error is acted on here; when the key is new the request goes its normal way.
+    if res, found, err := s.st.ReplayOf(r.Context(), ch.ID, key, bodyHash(ch.ID, "command", body)); err != nil {
+        s.fail(w, err); return
+    } else if found {
+        s.answerCommand(w, commandResult{version: res.Version, replayed: true, stored: res.Response})
         return
     }
+    res, err := s.runCommand(r.Context(), ch, in, key, bodyHash(ch.ID, "command", body), nil)
+    if err != nil { s.fail(w, err); return }
+    s.answerCommand(w, res)
+}
+
+// answerCommand writes the answer that was built inside the transaction and kept for repeats: a replay carries exact
+// the same bytes as the first answer. Only the replay header and the status differ between a first answer and a repeat.
+func (s *server) answerCommand(w http.ResponseWriter, res commandResult) {
     w.Header().Set("ETag", etag(res.version))
-    httpx.WriteJSON(w, 200, res.answer())
+    if res.replayed { w.Header().Set("Idempotent-Replay", "true") }
+    w.Header().Set("Content-Type", "application/json")
+    w.WriteHeader(200)
+    _, _ = w.Write(res.stored)
 }
 
 type commandResult struct {
@@ -67,29 +75,48 @@ type commandResult struct {
     stored      []byte
 }
 
-func (c commandResult) answer() commandResult { c.version = 0; return c }
-
-// earliest is the first second at which a command sent now can air.
-func (s *server) earliest() time.Time {
-    t := s.now().Add(s.cueLead)
-    if t.Nanosecond() != 0 { t = t.Truncate(time.Second).Add(time.Second) }
-    return t
+// answerBytes is the answer of the command, with the given warnings. It is built once, inside the transaction, and that
+// is the answer both to the first request and to every repeat of it.
+func (c commandResult) answerBytes(warnings []string) []byte {
+    o := c
+    o.Warnings = warnings
+    b, _ := json.Marshal(o)
+    return b
 }
 
-func (s *server) runCommand(ctx context.Context, ch models.Channel, in commandIn, key, hash string) (commandResult, error) {
+// earliest is the first whole second at which a command sent now can air, at or after now + CUE_LEAD_S.
+// A whole second is required: every segment lasts one second, so a cue cannot land between two of them.
+func (s *server) earliest() time.Time {
+    t := s.now().Add(s.cueLead)
+    if rem := t.Nanosecond(); rem != 0 { t = t.Add(time.Second - time.Duration(rem)) }
+    return t.Truncate(time.Second)
+}
+
+// commandAt is the second a command reaches the air: the earliest possible one, or the one in the request.
+// A request time that is not a whole second is taken as the next whole second at or after it: the engine cannot
+// change anything between two segments, so refusing the request would only make the caller round it itself.
+func (s *server) commandAt(in commandIn) (time.Time, error) {
+    at := s.earliest()
+    if in.At == "" || in.At == "now" { return at, nil }
+    t, err := time.Parse(time.RFC3339, in.At)
+    if err != nil { return time.Time{}, &schedule.Problem{Field: "at", Msg: `must be "now" or an RFC 3339 time`} }
+    if rem := t.Nanosecond(); rem != 0 {
+        // round up, not down: a cue must not air before the moment the caller named
+        t = t.Add(time.Second - time.Duration(rem))
+    }
+    t = t.UTC().Truncate(time.Second)
+    if t.Before(at) { return time.Time{}, &schedule.Problem{Field: "at", Msg: fmt.Sprintf("is too soon, the earliest moment is %s", at.Format(time.RFC3339))} }
+    return t, nil
+}
+
+func (s *server) runCommand(ctx context.Context, ch models.Channel, in commandIn, key, hash string, warnings []string) (commandResult, error) {
     switch in.Type {
     case "ad_break", "slate", "insert", "skip":
     default:
         return commandResult{}, &schedule.Problem{Field: "type", Msg: "must be ad_break, insert, skip or slate"}
     }
-    at := s.earliest()
-    if in.At != "" && in.At != "now" {
-        t, err := time.Parse(time.RFC3339, in.At)
-        if err != nil { return commandResult{}, &schedule.Problem{Field: "at", Msg: `must be "now" or an RFC 3339 time`} }
-        if t.Nanosecond() != 0 { return commandResult{}, &schedule.Problem{Field: "at", Msg: "must be a whole second"} }
-        if t.Before(at) { return commandResult{}, &schedule.Problem{Field: "at", Msg: fmt.Sprintf("is too soon, the earliest moment is %s", at.Format(time.RFC3339))} }
-        at = t.UTC()
-    }
+    at, err := s.commandAt(in)
+    if err != nil { return commandResult{}, err }
     ins, err := s.inserted(ctx, in)
     if err != nil { return commandResult{}, err }
 
@@ -115,8 +142,9 @@ func (s *server) runCommand(ctx context.Context, ch models.Channel, in commandIn
         if err != nil { return storage.Change{}, err }
         if _, err := schedule.CheckEntries(ed.Entries, ed.From, ed.To); err != nil { return storage.Change{}, err }
         out = commandResult{Type: in.Type, EffectiveAt: at, Entries: len(ed.Entries)}
+        // the answer built here is what a replay returns, byte for byte; the same struct is the answer to this request
         return storage.Change{From: ed.From, To: ed.To, Entries: ed.Entries,
-            Response: func(v int64) []byte { o := out; o.Version = v; b, _ := json.Marshal(o); return b }}, nil
+            Response: func(v int64) []byte { o := out; o.Version = v; return o.answerBytes(warnings) }}, nil
     })
     if err != nil { return commandResult{}, err }
     out.Version, out.version = res.Version, res.Version
@@ -167,6 +195,14 @@ func (s *server) scte35(w http.ResponseWriter, r *http.Request) {
     if err := decodeStrict(body, &in); err != nil { s.fail(w, err); return }
     key, err := idemKey(r)
     if err != nil { s.fail(w, err); return }
+    // a repeat is answered before the message is looked at, so that a returning "in" is still a replay after the break
+    // it ended has gone by
+    if res, found, err := s.st.ReplayOf(r.Context(), ch.ID, key, bodyHash(ch.ID, "scte35", body)); err != nil {
+        s.fail(w, err); return
+    } else if found {
+        s.answerCommand(w, commandResult{version: res.Version, replayed: true, stored: res.Response})
+        return
+    }
     raw, err := scte35.Parse(in.Message)
     if err != nil { s.fail(w, &schedule.Problem{Field: "message", Msg: err.Error()}); return }
     sec, err := scte35.Decode(raw)
@@ -183,19 +219,11 @@ func (s *server) scte35(w http.ResponseWriter, r *http.Request) {
         cmd.Type, cmd.Duration, cmd.SCTE35 = "ad_break", secs, scte35.Hex(raw)
         if !ins.Immediate { warnings = append(warnings, "splice_time is not used: the break starts at effective_at") }
     } else {
+        // return to the network: end the ad break that is on the air, and only that. Ending is the same edit as a skip,
+        // but it is refused unless a break is on the air, so a return with nothing to end changes nothing.
         cmd.Type, cmd.onlyBreak = "skip", true
     }
-    res, err := s.runCommand(r.Context(), ch, cmd, key, bodyHash(ch.ID, "scte35", body))
+    res, err := s.runCommand(r.Context(), ch, cmd, key, bodyHash(ch.ID, "scte35", body), warnings)
     if err != nil { s.fail(w, err); return }
-    if res.replayed {
-        w.Header().Set("ETag", etag(res.version))
-        w.Header().Set("Idempotent-Replay", "true")
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        _, _ = w.Write(res.stored)
-        return
-    }
-    res.Warnings = warnings
-    w.Header().Set("ETag", etag(res.version))
-    httpx.WriteJSON(w, 200, res)
+    s.answerCommand(w, res)
 }

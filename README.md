@@ -105,8 +105,12 @@ The full contract is [api/openapi.yaml](api/openapi.yaml) (a test checks that it
 **Keys and rights.** `API_KEY` is an administrator. `API_KEYS="name=secret:scopes:channels;..."` adds keys with limited rights: scopes `read`, `schedule`,
 `command`, `admin` (admin includes the rest), channels joined by `+` or `*`. A secret may be given as `sha256:<hex>`. No key: 401, not allowed: 403.
 
-**Schedule changes are safe to repeat and to race.** `Idempotency-Key` makes a repeated call return the first answer and change nothing.
-`If-Match: "<version>"` (the `ETag` of the last answer) refuses a change made on top of an outdated schedule with 412. Every change is one transaction.
+**Schedule changes are safe to repeat and to race.** Every write of one channel (a replace, a command, a SCTE-35 message) runs under one lock of the channel,
+one after the other, so a schedule never overlaps or loses an insert however many requests arrive at once. `Idempotency-Key` makes a repeated call return
+the first answer byte for byte — warnings and version included, with `Idempotent-Replay: true` — and change nothing; the same key with another body is 422.
+`If-Match: "<version>"` (the `ETag` of the last answer) refuses a change made on top of an outdated schedule with 412 and writes nothing. Every change is one
+transaction: a request that fails for any reason leaves the version and the entries as they were. A replace of a window inside a running movie cuts the
+movie at the window edges and keeps the parts outside, so replacing `10:00–10:05` does not lose the rest of a movie that runs to `11:00`.
 
 **Commands** (`POST .../commands`) edit the schedule so that the change reaches the stream as soon as the engine allows, and answer with `effective_at`:
 
@@ -118,6 +122,7 @@ curl -s localhost:8081/v1/channels/c1/commands -H "$H" -d '{"type":"slate","dura
 ```
 
 The entry that was cut resumes where it stopped and later entries move by the inserted time. A command airs `CUE_LEAD_S` (default 3) seconds after it was sent,
+rounded up to the next whole second (`at` is a whole second too: a time between two seconds is taken at the later one),
 and an ad break needs at least that much plus `LIVE_LEAD_S` until it is in the playlist. With the tight profile below it is about 3 s from the call to the air.
 
 **Events.** The engine publishes `engine.started`, `program.started`, `break.started`, `break.ended`, `slate.started`, `slate.ended`, `source.error`,
