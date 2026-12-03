@@ -116,11 +116,11 @@ func TestServer_HandleControl_DataConnection(t *testing.T) {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
 
-	val, ok := srv.tunnels.Load(sub)
+	val, ok := srv.sessions.Load(sub)
 	if !ok {
-		t.Fatalf("subdomain not found in tunnels map")
+		t.Fatalf("subdomain not found in sessions registry")
 	}
-	client := val.(ClientConnection)
+	client := val
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -161,11 +161,11 @@ func TestServer_HandleControl_DataConnection_RejectsInvalidSecret(t *testing.T) 
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
 
-	val, ok := srv.tunnels.Load(sub)
+	val, ok := srv.sessions.Load(sub)
 	if !ok {
-		t.Fatalf("subdomain not found in tunnels map")
+		t.Fatalf("subdomain not found in sessions registry")
 	}
-	client := val.(ClientConnection)
+	client := val
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -257,8 +257,8 @@ func TestServer_ServeHTTP_NonHijacker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
+	val, _ := srv.sessions.Load(sub)
+	client := val
 
 	// Place a data connection in the client's queue so ServeHTTP doesn't block
 	client.dataConns <- c1
@@ -287,8 +287,8 @@ func TestServer_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
+	val, _ := srv.sessions.Load(sub)
+	client := val
 
 	client.dataConns <- tunnelServerConn
 
@@ -495,8 +495,8 @@ func TestServer_MultiTenant_Routing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register alice: %v", err)
 	}
-	valA, _ := srv.tunnels.Load("alice")
-	alice := valA.(ClientConnection)
+	valA, _ := srv.sessions.Load("alice")
+	alice := valA
 	alice.dataConns <- aliceServer
 
 	// Setup Bob
@@ -506,8 +506,8 @@ func TestServer_MultiTenant_Routing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register bob: %v", err)
 	}
-	valB, _ := srv.tunnels.Load("bob")
-	bob := valB.(ClientConnection)
+	valB, _ := srv.sessions.Load("bob")
+	bob := valB
 	bob.dataConns <- bobServer
 
 	ts := httptest.NewServer(srv)
@@ -568,6 +568,8 @@ func TestServer_MultiTenant_Routing(t *testing.T) {
 
 func Test_HandleControl_KeepAliveAndDisconnect(t *testing.T) {
 	srv := NewServer("tunnel.localhost.com", 7890, 8080)
+	// Short retention window so the test does not wait on the production default.
+	srv.SetRetentionPeriod(200 * time.Millisecond)
 	clientConn, serverConn := net.Pipe()
 	go srv.handleControlConnection(serverConn)
 
@@ -579,9 +581,13 @@ func Test_HandleControl_KeepAliveAndDisconnect(t *testing.T) {
 	var resp protocol.TunnelResponse
 	_ = json.NewDecoder(clientConn).Decode(&resp)
 
-	// 3. Check is the subdomain actually stored in srv.tunnels
-	if _, ok := srv.tunnels.Load("example"); !ok {
-		t.Fatal("expected subdomain to be registered in map")
+	// 3. Check is the subdomain actually stored in srv.sessions
+	session, ok := srv.sessions.Load("example")
+	if !ok {
+		t.Fatal("expected subdomain to be registered in registry")
+	}
+	if session.State() != stateActive {
+		t.Fatal("expected freshly registered session to be active")
 	}
 
 	// client sends ping to server
@@ -591,25 +597,36 @@ func Test_HandleControl_KeepAliveAndDisconnect(t *testing.T) {
 		}
 	}
 
-	// tunnel must still be alive in srv.tunnels
-	if _, ok := srv.tunnels.Load("example"); !ok {
+	// tunnel must still be alive in srv.sessions
+	if _, ok := srv.sessions.Load("example"); !ok {
 		t.Fatal("tunnel was unexpectedly removed")
 	}
 
 	// client closed connection
 	clientConn.Close()
 
-	// give the goroutine time to detect the disconnection and remove the tunnel
-	time.Sleep(50 * time.Millisecond)
-	// tunnel must be removed now
-	if _, ok := srv.tunnels.Load("example"); ok {
-		t.Fatal("expected subdomain to be deleted after the client disconnects")
+	// give the goroutine time to detect the disconnection and enter retention
+	waitUntil(t, func() bool {
+		s, ok := srv.sessions.Load("example")
+		return ok && s.State() == stateRetained
+	}, time.Second, "expected subdomain to enter retention after the client disconnects")
+
+	// the lease is still held during the retention window
+	if _, ok := srv.sessions.Load("example"); !ok {
+		t.Fatal("expected subdomain to remain registered during the retention window")
 	}
+
+	// after the retention window elapses with no takeover, the lease is released
+	waitUntil(t, func() bool {
+		_, ok := srv.sessions.Load("example")
+		return !ok
+	}, time.Second, "expected subdomain to be released after the retention window")
 }
 
 func Test_HandleControl_HeartbeatTimeout(t *testing.T) {
 	srv := NewServer("tunnel.localhost.com", 7890, 8080)
 	srv.SetControlTimeout(50 * time.Millisecond) // Evict after 50ms of silence
+	srv.SetRetentionPeriod(200 * time.Millisecond)
 
 	clientConn, serverConn := net.Pipe()
 	go srv.handleControlConnection(serverConn)
@@ -622,7 +639,7 @@ func Test_HandleControl_HeartbeatTimeout(t *testing.T) {
 	_ = json.NewDecoder(clientConn).Decode(&resp)
 
 	// 2. Verify registered
-	if _, ok := srv.tunnels.Load("ghost-app"); !ok {
+	if _, ok := srv.sessions.Load("ghost-app"); !ok {
 		t.Fatal("expected ghost-app to be registered")
 	}
 
@@ -630,10 +647,18 @@ func Test_HandleControl_HeartbeatTimeout(t *testing.T) {
 	// We wait past the 50ms deadline:
 	time.Sleep(100 * time.Millisecond)
 
-	// 4. Verify the server automatically evicted the zombie tunnel!
-	if _, ok := srv.tunnels.Load("ghost-app"); ok {
-		t.Fatal("expected ghost-app to be evicted after heartbeat timeout")
-	}
+	// 4. The zombie control connection is detected and the session enters
+	// retention instead of serving traffic from stale sockets.
+	waitUntil(t, func() bool {
+		s, ok := srv.sessions.Load("ghost-app")
+		return ok && s.State() == stateRetained
+	}, time.Second, "expected ghost-app to enter retention after heartbeat timeout")
+
+	// 5. Once the retention window passes, the lease is fully released.
+	waitUntil(t, func() bool {
+		_, ok := srv.sessions.Load("ghost-app")
+		return !ok
+	}, time.Second, "expected ghost-app lease to be released after retention")
 
 }
 
@@ -684,7 +709,7 @@ func Test_HandleControl_OversizePayload(t *testing.T) {
 	}
 
 	// Verify the subdomain was not registered
-	if _, ok := srv.tunnels.Load(sub); ok {
+	if _, ok := srv.sessions.Load(sub); ok {
 		t.Error("expected subdomain not to be registered for oversize payload")
 	}
 }
@@ -721,8 +746,8 @@ func TestServer_ServeHTTP_SymmetricTeardown_VisitorDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
+	val, _ := srv.sessions.Load(sub)
+	client := val
 	client.dataConns <- serverDataConn
 
 	ts := httptest.NewServer(srv)

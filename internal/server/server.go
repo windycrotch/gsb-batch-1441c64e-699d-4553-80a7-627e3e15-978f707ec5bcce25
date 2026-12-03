@@ -29,7 +29,11 @@ type Server struct {
 	controlTimeout    time.Duration // after this duration of no client activity, connection is closed
 	handshakeTimeout  time.Duration
 	maxHandshakeBytes int
-	tunnels           sync.Map
+	retentionPeriod   time.Duration // grace window a subdomain is retained after its control connection drops
+	sessions          *sessionRegistry
+	reapers           sync.WaitGroup // tracks background retention/reaper goroutines
+	stopOnce          sync.Once
+	stopCh            chan struct{} // closed by Stop so reapers exit immediately on shutdown
 	controlListener   net.Listener
 	publicListener    net.Listener
 	ready             chan struct{}
@@ -42,14 +46,6 @@ const (
 	maxHandshakeBytes       = 4 * 1024 // 4kb max handshake
 )
 
-// ClientConnection represents a connected client
-type ClientConnection struct {
-	conn          net.Conn
-	subdomain     string
-	dataConns     chan net.Conn
-	sessionSecret string
-}
-
 // NewServer creates a new server.
 func NewServer(domain string, controlPort, publicPort int) *Server {
 	return &Server{
@@ -59,12 +55,25 @@ func NewServer(domain string, controlPort, publicPort int) *Server {
 		controlTimeout:    defaultControlTimeout,
 		handshakeTimeout:  defaultHandshakeTimeout,
 		maxHandshakeBytes: maxHandshakeBytes,
+		retentionPeriod:   defaultSessionRetention,
+		sessions:          newSessionRegistry(),
+		stopCh:            make(chan struct{}),
 		ready:             make(chan struct{}), // Used by Listeners to signal readiness.
 	}
 }
 
 func (s *Server) WithToken(token string) *Server {
 	s.token = strings.TrimSpace(token)
+	return s
+}
+
+// WithRetentionPeriod configures how long a subdomain stays in the retained
+// state after its control connection disconnects, before being fully released.
+// Non-positive values are ignored so the default retention window is kept.
+func (s *Server) WithRetentionPeriod(d time.Duration) *Server {
+	if d > 0 {
+		s.retentionPeriod = d
+	}
 	return s
 }
 
@@ -106,9 +115,17 @@ func generateSessionSecret() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+func errSubdomainInUse(subdomain string) error {
+	return fmt.Errorf("subdomain '%s' is already in use", subdomain)
+}
+
 // registerSubdomain reserves a custom or random subdomain for a new client.
-// It initializes the ClientConnection with a dedicated dataConns buffer
-// and registers it in the tunnels map.
+//
+// If the subdomain is currently inside its retention window, the request is
+// treated as a lease takeover: the previous session is terminated (all of its
+// queued data connections are closed) and the new client starts with an empty
+// buffer. An active subdomain, or a retained one that cannot be replaced, still
+// produces an "already in use" error.
 func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, string, error) {
 	secret, err := generateSessionSecret()
 	if err != nil {
@@ -121,14 +138,9 @@ func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, str
 			return "", "", err
 		}
 
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     subdomain,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
-		}
-		if _, loaded := s.tunnels.LoadOrStore(subdomain, client); loaded {
-			return "", "", fmt.Errorf("subdomain '%s' is already in use", subdomain)
+		session := newSession(conn, subdomain, secret, defaultDataConnBuffer)
+		if err := s.storeSession(subdomain, session); err != nil {
+			return "", "", err
 		}
 		return subdomain, secret, nil
 	}
@@ -140,18 +152,64 @@ func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, str
 		if err != nil {
 			return "", "", err
 		}
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     sub,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
+		session := newSession(conn, sub, secret, defaultDataConnBuffer)
+		if err := s.storeSession(sub, session); err != nil {
+			if strings.Contains(err.Error(), "already in use") {
+				continue // collision with an active or retained lease, retry
+			}
+			return "", "", err
 		}
-		if _, loaded := s.tunnels.LoadOrStore(sub, client); !loaded {
-			return sub, secret, nil
-		}
+		return sub, secret, nil
 	}
 
 	return "", "", fmt.Errorf("failed to generate unique subdomain")
+}
+
+// storeSession inserts a new active session into the registry. When the
+// subdomain lease is held by a retained session, the lease is taken over: the
+// old session is terminated immediately and its reaper is cancelled. An active
+// lease holder rejects the registration.
+func (s *Server) storeSession(subdomain string, session *ClientConnection) error {
+	previous, err := s.sessions.takeoverRetained(subdomain, session)
+	if err != nil {
+		return err
+	}
+	if previous != nil {
+		previous.terminate()
+	}
+	return nil
+}
+
+// retainSession moves a disconnected control connection's session into the
+// retention window and starts a background reaper that fully releases it once
+// the window elapses. A takeover or server shutdown cancels the wait early.
+func (s *Server) retainSession(subdomain string, session *ClientConnection) {
+	// Register the reaper before flipping the state so Stop can never observe
+	// a retained session whose goroutine is not tracked yet.
+	s.reapers.Add(1)
+	if !session.markRetained() {
+		s.reapers.Done()
+		return
+	}
+
+	go func() {
+		defer s.reapers.Done()
+
+		timer := time.NewTimer(s.retentionPeriod)
+		defer timer.Stop()
+
+		select {
+		case <-timer.C:
+			// Retention elapsed with no takeover: release the lease and close
+			// every queued data connection left behind by the dead client.
+			s.sessions.delete(subdomain, session)
+			session.terminate()
+		case <-session.Done():
+			// A takeover (or shutdown) already terminated this session.
+		case <-s.stopCh:
+			// Shutdown: stopCh is closed and terminateAll handles cleanup.
+		}
+	}()
 }
 
 // handleControlConnection processes an incoming client socket.
@@ -175,27 +233,25 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 
 	// Phase 1: Data socket - park in tenant's buffer and exit
 	if req.Type == protocol.TypeData {
-		val, ok := s.tunnels.Load(req.Subdomain)
+		session, ok := s.sessions.Load(req.Subdomain)
 		if !ok {
 			conn.Close() // Subdomain not registered, reject
 			return
 		}
 
-		client := val.(ClientConnection)
-
 		// Verify that this data socket holds the secret for his tunnel
-		if subtle.ConstantTimeCompare([]byte(req.SessionSecret), []byte(client.sessionSecret)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(req.SessionSecret), []byte(session.sessionSecret)) != 1 {
 			conn.Close() // Invalid session secret
 			return
 		}
 
-		select {
-		case client.dataConns <- conn:
-			return // Parked in tenant's pool
-		default:
-			conn.Close() // Buffer full (10 sockets already waiting), drop excess
+		// Retained/released sessions must never accept new data sockets: stale
+		// clients reconnecting with an old secret get their sockets dropped.
+		if !session.parkDataConnection(conn) {
+			conn.Close()
 			return
 		}
+		return
 	}
 
 	if s.token != "" {
@@ -216,7 +272,12 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 		return
 	}
 
-	defer s.tunnels.Delete(subdomain) // cleanup when connection closes/done
+	session, ok := s.sessions.Load(subdomain)
+	if !ok {
+		// Should never happen: registerSubdomain just stored it. Fail closed.
+		conn.Close()
+		return
+	}
 
 	// 4. Send Response
 	publicURL := fmt.Sprintf("http://%s.%s:%d", subdomain, s.domain, s.publicPort)
@@ -227,6 +288,10 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 		MaxConnections: defaultDataConnBuffer,
 	}
 	if err := json.NewEncoder(conn).Encode(resp); err != nil {
+		// The client never received its lease: roll the registration back so
+		// the subdomain does not get stuck (and never enters retention).
+		s.sessions.delete(subdomain, session)
+		session.terminate()
 		conn.Close()
 		return
 	}
@@ -246,6 +311,10 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 
 	conn.Close()
 
+	// Control connection is gone: enter the retention window instead of
+	// deleting the lease immediately, so queued data connections stay isolated
+	// from any re-registration until a takeover or the lease expires.
+	s.retainSession(subdomain, session)
 }
 
 // Start runs the server. It blocks until ctx is cancelled.
@@ -310,21 +379,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	val, ok := s.tunnels.Load(subdomain)
+	session, ok := s.sessions.Load(subdomain)
 	if !ok {
 		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 		return
 	}
-	client := val.(ClientConnection)
+
+	// A retained session no longer serves public traffic. Fail immediately with
+	// an explicit gateway error instead of waiting on sockets owned by a dead
+	// control connection.
+	if !session.isActive() {
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	}
+
 	var dataConn net.Conn
 
 	select {
-	case dataConn = <-client.dataConns:
+	case dataConn = <-session.dataConns:
 		// got one
+	case <-session.Retained():
+		// The control connection dropped while we waited: do not touch the
+		// stale session's sockets.
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
 	case <-time.After(5 * time.Second):
 		http.Error(w, "504 Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	case <-r.Context().Done():
+		return
+	}
+
+	// Re-check under the race window: a dequeued socket must never be used if
+	// the session transitioned to retention while the select was resolving.
+	if !session.isActive() {
+		_ = dataConn.Close()
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 		return
 	}
 
@@ -336,7 +426,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// to write an HTTP response using ResponseWriter.
 	//
 	// By calling Hijack(), we are telling net/http:
-	// "Stop managing this connection. Give me the raw TCP socket.
+	// "Stop managing the connection. Give me the raw TCP socket.
 	//  I will handle all reads/writes manually from now on."
 	//
 	// After this call:
@@ -433,14 +523,25 @@ func (s *Server) Ready() <-chan struct{} {
 	return s.ready
 }
 
-// Stop gracefully shuts down the server.
+// Stop gracefully shuts down the server. It closes the listeners, terminates
+// every active and retained session (including all queued data connections and
+// control sockets) and waits for background retention reapers to exit, so no
+// goroutine or socket outlives the server.
 func (s *Server) Stop() error {
-	if s.controlListener != nil {
-		s.controlListener.Close()
-	}
-	if s.publicListener != nil {
-		s.publicListener.Close()
-	}
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		if s.controlListener != nil {
+			s.controlListener.Close()
+		}
+		if s.publicListener != nil {
+			s.publicListener.Close()
+		}
+		// Release all sessions and close their sockets. Reapers blocked on the
+		// retention timer observe stopCh (or session.Done) and return.
+		s.sessions.terminateAll()
+	})
+
+	s.reapers.Wait()
 	return nil
 }
 
@@ -460,4 +561,12 @@ func (s *Server) SetControlTimeout(d time.Duration) {
 // SetHandshakeTimeout sets the handshake timeout.
 func (s *Server) SetHandshakeTimeout(d time.Duration) {
 	s.handshakeTimeout = d
+}
+
+// SetRetentionPeriod configures the retention window applied after a control
+// connection disconnects. Non-positive values keep the current setting.
+func (s *Server) SetRetentionPeriod(d time.Duration) {
+	if d > 0 {
+		s.retentionPeriod = d
+	}
 }

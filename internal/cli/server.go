@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -32,6 +34,7 @@ func newServerCmd() *cobra.Command {
 	cmd.Flags().IntP("public-port", "p", 8080, "Port for public HTTP traffic")
 	cmd.Flags().StringP("domain", "d", "localhost", "Domain for public URLs")
 	cmd.Flags().StringP("token", "t", "", "Auth token to protect the server (or EXPOSE_SERVER_TOKEN env)")
+	cmd.Flags().Duration("retention", 0, "How long a subdomain is retained after its control connection disconnects before being released (or EXPOSE_SERVER_RETENTION env, e.g. 30s)")
 	return cmd
 }
 
@@ -46,6 +49,21 @@ func runServerCmd(cmd *cobra.Command, _ []string) error {
 	}
 
 	srv := server.NewServer(domain, controlPort, publicPort).WithToken(token)
+
+	// Retention window: explicit flag wins, otherwise the env var, otherwise
+	// the server's built-in default. Invalid values fall back to the default.
+	retention, _ := cmd.Flags().GetDuration("retention")
+	if retention == 0 {
+		if raw := strings.TrimSpace(os.Getenv("EXPOSE_SERVER_RETENTION")); raw != "" {
+			if parsed, err := time.ParseDuration(raw); err == nil {
+				retention = parsed
+			} else {
+				fmt.Printf("Ignoring invalid EXPOSE_SERVER_RETENTION %q: %v\n", raw, err)
+			}
+		}
+	}
+	srv.WithRetentionPeriod(retention)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
