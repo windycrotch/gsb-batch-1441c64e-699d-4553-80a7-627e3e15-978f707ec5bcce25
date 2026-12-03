@@ -19,6 +19,8 @@ package taskmanager
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"time"
 
@@ -86,11 +88,37 @@ func (rtm *RestfulTaskManager) StartTaskManager(ctx context.Context) {
 
 	rtm._prepareHttpServer()
 
+	// Listen in the background so a shutdown signal can stop the server
+	// gracefully instead of leaving the process blocked in Listen.
+	listenError := make(chan error, 1)
+	go func() {
+		listenError <- rtm.app.Listen(listenAddress)
+	}()
+
 	select {
 	case <-ctx.Done():
+		rtm.Logger.Info(
+			"restful_task_manager",
+			"shutdown signal received, stopping restful server",
+			map[string]interface{}{
+				"task_manager_worker_id": rtm._taskManagerWorkerID,
+				"protocol":               "restful",
+			},
+		)
+		if err := rtm.app.Shutdown(); err != nil {
+			rtm.Logger.Error(
+				"restful_task_manager",
+				fmt.Sprintf("error while shutting down restful server: %v", err.Error()),
+				map[string]interface{}{
+					"task_manager_worker_id": rtm._taskManagerWorkerID,
+					"protocol":               "restful",
+				},
+			)
+		}
+		<-listenError
 		return
-	default:
-		if err := rtm.app.Listen(listenAddress); err != nil {
+	case err := <-listenError:
+		if err != nil {
 			rtm.Logger.Error(
 				"restful_task_manager.Run",
 				err.Error(),
@@ -102,6 +130,7 @@ func (rtm *RestfulTaskManager) StartTaskManager(ctx context.Context) {
 			)
 			os.Exit(1)
 		}
+		return
 	}
 }
 
@@ -212,15 +241,26 @@ func (rtm *RestfulTaskManager) _endpointCreateNewTask(c *fiber.Ctx) error {
 	queueable.Priority = *task.Priority
 	queueable.Payload = task
 
+	// Enqueue is idempotent: an existing waiting task is not duplicated and a
+	// task which already reached a terminal state is reported as a conflict.
 	if err := rtm.Database.Enqueue(rtm._videoTranscoderQueue, queueable); err != nil {
 		rtm.Logger.Error(
 			"restful_task_manager.create_new_task",
-			"error when saving task in database",
+			fmt.Sprintf("error when saving task in database: %v", err.Error()),
 			map[string]interface{}{
 				"task_manager_worker_id": rtm._taskManagerWorkerID,
 				"task_id":                task.ID,
 			},
 		)
+
+		if errors.Is(err, database.ErrItemInTerminalState) || errors.Is(err, database.ErrItemInFlight) {
+			return c.Status(fiber.StatusConflict).JSON(data.Response{
+				Error:   true,
+				Message: err.Error(),
+				Payload: nil,
+			})
+		}
+
 		return err
 	}
 

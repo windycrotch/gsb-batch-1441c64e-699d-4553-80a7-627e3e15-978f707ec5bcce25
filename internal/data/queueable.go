@@ -29,6 +29,12 @@ type Queueable struct {
 
 	// Payload to process when its dequeued.
 	Payload interface{} `json:"queue_item_payload,omitempty"`
+
+	// Claim is a transient ownership token assigned by Dequeue. It is made of
+	// "<worker_id>|<token>|<claimed_at>|<priority>" and is never persisted as
+	// part of the item itself; it only travels with the in-memory item so that
+	// status transitions can be proven to belong to the current holder.
+	Claim string `json:"-"`
 }
 
 func (q Queueable) MarshalBinary() ([]byte, error) {

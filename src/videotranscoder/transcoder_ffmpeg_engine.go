@@ -79,16 +79,34 @@ func (fte *FfmpegTranscoderEngine) StarTranscoderEngine(ctx context.Context) {
 	// get video transcoder time interval for pooling new tasks.
 	checkNewTaskInterval := fte.Config.GetInt("Components.VideoTranscoding.CheckNewTaskInterval")
 
+	// A ticker keeps the worker responsive to shutdown signals even during a
+	// long polling interval.
+	ticker := time.NewTicker(time.Duration(checkNewTaskInterval) * time.Second)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
+			// Every task is processed synchronously before returning to the
+			// polling loop, so no task is ever in flight on shutdown.
 			return
-		default:
+		case <-ticker.C:
 
-			time.Sleep(time.Duration(checkNewTaskInterval) * time.Second)
+			queueableItem, recoveredItems, err := fte.Database.Dequeue(
+				fte._videoTranscoderQueue,
+				database.DequeueOptions{
+					WorkerID:   fte._videoTranscoderWorkerID,
+					WorkerType: Name,
+					RetryLimit: fte._retryLimit(),
+				},
+			)
 
-			queueableItem, err := fte.Database.Dequeue(fte._videoTranscoderQueue, fte._videoTranscoderWorkerID)
-			fte._queueable = &queueableItem
+			// Tasks abandoned by a dead worker which exhausted their retries
+			// are already marked as failed in the queue; send the terminal
+			// failure callback so the business receiver is not left hanging.
+			for _, recoveredItem := range recoveredItems {
+				fte._notifyAbandonedTask(recoveredItem)
+			}
 
 			if err != nil {
 				fte.Logger.Debug(
@@ -100,6 +118,8 @@ func (fte *FfmpegTranscoderEngine) StarTranscoderEngine(ctx context.Context) {
 				)
 				continue
 			}
+
+			fte._queueable = &queueableItem
 
 			fte.Logger.Success(
 				"ffmpeg_transcoder_engine",
@@ -798,65 +818,85 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderProcessingLog() error {
 // _cleanAndPrepareForNextTask clean up after finish transcoding
 func (fte *FfmpegTranscoderEngine) _cleanAndPrepareForNextTask() {
 
-	// remove temporary input video file
-	_ = os.RemoveAll(fte._temporaryInputVideoFile.FullPath())
+	// A task can fail before all temporary files were prepared (for example a
+	// malformed payload), so every cleanup step is guarded.
+	if fte._temporaryInputVideoFile != nil {
+		_ = os.RemoveAll(fte._temporaryInputVideoFile.FullPath())
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary input video file",
-		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
-			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-			"temporary_input_video_file": fte._temporaryInputVideoFile.FullPath(),
-		},
-	)
-
-	// remove temporary video transcoder processing log file
-	_ = os.RemoveAll(fte._temporaryProcessingLogFile.FullPath())
-
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary input video file",
-		map[string]interface{}{
-			"task_id":                       fte._queueable.ID,
-			"video_transcoder_worker_id":    fte._videoTranscoderWorkerID,
-			"temporary_processing_log_file": fte._temporaryProcessingLogFile.FullPath(),
-		},
-	)
-
-	// remove temporary video output files
-	for _, temporaryOutputVideoFile := range *fte._temporaryOutputVideoFiles {
-		_ = os.RemoveAll(temporaryOutputVideoFile.FullPath())
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary input video file",
+			map[string]interface{}{
+				"task_id":                    fte._queueable.ID,
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"temporary_input_video_file": fte._temporaryInputVideoFile.FullPath(),
+			},
+		)
 	}
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary video output files",
-		map[string]interface{}{
-			"task_id":                      fte._queueable.ID,
-			"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
-			"temporary_video_output_files": fte._temporaryOutputVideoFiles,
-		},
-	)
+	// remove temporary video transcoder processing log file
+	if fte._temporaryProcessingLogFile != nil {
+		_ = os.RemoveAll(fte._temporaryProcessingLogFile.FullPath())
+
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary processing log file",
+			map[string]interface{}{
+				"task_id":                       fte._queueable.ID,
+				"video_transcoder_worker_id":    fte._videoTranscoderWorkerID,
+				"temporary_processing_log_file": fte._temporaryProcessingLogFile.FullPath(),
+			},
+		)
+	}
+
+	// remove temporary video output files
+	if fte._temporaryOutputVideoFiles != nil {
+		for _, temporaryOutputVideoFile := range *fte._temporaryOutputVideoFiles {
+			_ = os.RemoveAll(temporaryOutputVideoFile.FullPath())
+		}
+
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary video output files",
+			map[string]interface{}{
+				"task_id":                      fte._queueable.ID,
+				"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
+				"temporary_video_output_files": fte._temporaryOutputVideoFiles,
+			},
+		)
+	}
 
 	// remove temporary transcoding working space
-	_ = os.RemoveAll(fte._temporaryWorkingPath)
+	if fte._temporaryWorkingPath != "" {
+		_ = os.RemoveAll(fte._temporaryWorkingPath)
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary transcoding working space",
-		map[string]interface{}{
-			"task_id":                      fte._queueable.ID,
-			"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
-			"temporary_video_output_files": fte._temporaryWorkingPath,
-		},
-	)
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary transcoding working space",
+			map[string]interface{}{
+				"task_id":                    fte._queueable.ID,
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"temporary_working_path":     fte._temporaryWorkingPath,
+			},
+		)
+	}
+
+	// Reset per-task state so a later task never inherits stale pointers.
+	fte._queueable = nil
+	fte._taskPayload = nil
+	fte._inputVideoInformation = nil
+	fte._temporaryWorkingPath = ""
+	fte._temporaryInputVideoFile = nil
+	fte._temporaryProcessingLogFile = nil
+	fte._temporaryOutputVideoFiles = nil
+	fte._sourceInputVideoFile = nil
+	fte._finalProcessingLogFile = nil
+	fte._finalOutputVideoFiles = nil
 
 	fte.Logger.Info(
 		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
 		"clean up working space is done",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
@@ -889,7 +929,7 @@ func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
 	callback.TaskTimeline.Started = fte._taskPayload.StartedAt
 
 	queueable.ID = fte._queueable.ID
-	queueable.Payload = fte._queueable.Priority
+	queueable.Priority = fte._queueable.Priority
 	queueable.Payload = callback
 
 	_ = fte.Database.Enqueue(fte._callbackManagerQueue, *queueable)
@@ -915,19 +955,112 @@ func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
 
 }
 
+// _retryLimit returns the configured retry limit for transcoding tasks.
+func (fte *FfmpegTranscoderEngine) _retryLimit() int {
+	retryLimit := fte.Config.GetInt("Components.VideoTranscoding.MakeAsFailedAfterRetry")
+	if retryLimit <= 0 {
+		retryLimit = 1
+	}
+	return retryLimit
+}
+
+// _notifyAbandonedTask sends a terminal failure callback for a task which was
+// abandoned by a dead worker and reached its retry limit. Without this the
+// business receiver would never hear about the task again.
+func (fte *FfmpegTranscoderEngine) _notifyAbandonedTask(recoveredItem database.RecoveredItem) {
+
+	payloadBytes, err := json.Marshal(recoveredItem.Item.Payload)
+	if err != nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.notify_abandoned_task",
+			fmt.Sprintf("cannot cast abandoned task payload: %v", err.Error()),
+			map[string]interface{}{
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"task_id":                    recoveredItem.Item.ID,
+			},
+		)
+		return
+	}
+
+	var task data.Task
+	if err := json.Unmarshal(payloadBytes, &task); err != nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.notify_abandoned_task",
+			fmt.Sprintf("cannot cast abandoned task payload to task struct: %v", err.Error()),
+			map[string]interface{}{
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"task_id":                    recoveredItem.Item.ID,
+			},
+		)
+		return
+	}
+
+	if task.Callback.URL == "" {
+		return
+	}
+
+	callback := &data.Callback{
+		TaskId:   task.ID,
+		Priority: task.Priority,
+		URL:      task.Callback.URL,
+		Data:     task.Callback.Data,
+		Error:    true,
+		Message:  recoveredItem.FailureCause,
+	}
+	callback.TaskTimeline.Add = task.CreatedAt
+	callback.TaskTimeline.Failed = task.FailedAt
+	callback.TaskTimeline.Finished = task.FinishedAt
+	callback.TaskTimeline.Started = task.StartedAt
+
+	priority := float64(0)
+	if task.Priority != nil {
+		priority = *task.Priority
+	}
+
+	callbackQueueable := data.Queueable{
+		ID:       recoveredItem.Item.ID,
+		Priority: priority,
+		Payload:  callback,
+	}
+
+	if err := fte.Database.Enqueue(fte._callbackManagerQueue, callbackQueueable); err != nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.notify_abandoned_task",
+			fmt.Sprintf("cannot enqueue terminal failure callback: %v", err.Error()),
+			map[string]interface{}{
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"task_id":                    recoveredItem.Item.ID,
+			},
+		)
+		return
+	}
+
+	fte.Logger.Warn(
+		"ffmpeg_transcoder_engine.notify_abandoned_task",
+		"abandoned task reached its retry limit and a failure callback was queued",
+		map[string]interface{}{
+			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			"task_id":                    recoveredItem.Item.ID,
+			"failure_cause":              recoveredItem.FailureCause,
+		},
+	)
+}
+
 // _failedTask inform queue about failed task
 func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 
 	// move video transcoder processing logs to main filesystem.
-	if err := fte._moveTranscoderProcessingLog(); err != nil {
-		fte.Logger.Error(
-			"ffmpeg_transcoder_engine.failed_task",
-			fmt.Sprintf("error when move video transcoder processing logs to main filesystem: %v", err),
-			map[string]interface{}{
-				"task_id":                    fte._queueable.ID,
-				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-			},
-		)
+	if fte._temporaryProcessingLogFile != nil {
+		if moveErr := fte._moveTranscoderProcessingLog(); moveErr != nil {
+			fte.Logger.Error(
+				"ffmpeg_transcoder_engine.failed_task",
+				fmt.Sprintf("error when move video transcoder processing logs to main filesystem: %v", moveErr),
+				map[string]interface{}{
+					"task_id":                    fte._queueable.ID,
+					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				},
+			)
+		}
 	}
 
 	fte.Logger.Info(
@@ -944,18 +1077,58 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 		"debug": debug.Stack(),
 	}
 
-	jsonError, _ := json.Marshal(customError)
+	jsonError, marshalError := json.Marshal(customError)
+	lastError := string(jsonError)
+	if marshalError != nil {
+		// Redis deletes hash fields written with an empty string, so a fallback
+		// is always kept to preserve the last error.
+		lastError = err.Error()
+	}
 
 	fte._taskPayload.FailedAt = time.Now().UnixMilli()
 
 	fte._queueable.Payload = fte._taskPayload
 
-	//get retry config for video video transcoder
-	retryCount := fte.Database.TotalRetry(fte._videoTranscoderQueue, *fte._queueable)
-	retryLimit := fte.Config.GetInt("Components.VideoTranscoding.MakeAsFailedAfterRetry")
+	// The queue decides atomically whether this attempt exhausted the retry
+	// limit and increments the retry counter exactly once.
+	retryLimit := fte._retryLimit()
+	failed, retryCount, queueErr := fte.Database.Retry(
+		fte._videoTranscoderQueue,
+		*fte._queueable,
+		retryLimit,
+		errors.New(lastError),
+	)
+
+	if queueErr != nil {
+		if errors.Is(queueErr, database.ErrItemInTerminalState) {
+			// The task was already resolved elsewhere (for example by a
+			// recovery path); do not produce a duplicate failure callback.
+			fte.Logger.Warn(
+				"ffmpeg_transcoder_engine.failed_task",
+				"task already reached a terminal state, failure was not counted again",
+				map[string]interface{}{
+					"task_id":                    fte._queueable.ID,
+					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				},
+			)
+			fte._cleanAndPrepareForNextTask()
+			return
+		}
+
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.failed_task",
+			fmt.Sprintf("cannot update task retry state: %v", queueErr.Error()),
+			map[string]interface{}{
+				"task_id":                    fte._queueable.ID,
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+		fte._cleanAndPrepareForNextTask()
+		return
+	}
 
 	//make it fail when arrive to retry limit
-	if retryCount >= retryLimit {
+	if failed {
 		fte.Logger.Debug(
 			"ffmpeg_transcoder_engine.failed_task",
 			"failed to transcode task after too many retries",
@@ -967,7 +1140,6 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 			},
 		)
 		fte._createNewCallback(err)
-		_ = fte.Database.Failed(fte._videoTranscoderQueue, *fte._queueable, errors.New(string(jsonError)))
 		fte._cleanAndPrepareForNextTask()
 		return
 	}
@@ -983,7 +1155,6 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 		},
 	)
 
-	_ = fte.Database.Enqueue(fte._videoTranscoderQueue, *fte._queueable)
 	fte._cleanAndPrepareForNextTask()
 }
 
@@ -1028,7 +1199,21 @@ func (fte *FfmpegTranscoderEngine) _successTask() {
 
 	fte._queueable.Payload = fte._taskPayload
 
-	_ = fte.Database.Finished(fte._videoTranscoderQueue, *fte._queueable)
+	// Only the worker which still owns the claim may finish the task. If the
+	// claim was taken over (for example because this worker looked dead) the
+	// result is discarded instead of producing a second success callback.
+	if finishErr := fte.Database.Finished(fte._videoTranscoderQueue, *fte._queueable); finishErr != nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.success_task",
+			fmt.Sprintf("cannot mark task as finished: %v", finishErr.Error()),
+			map[string]interface{}{
+				"task_id":                    fte._queueable.ID,
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+		fte._cleanAndPrepareForNextTask()
+		return
+	}
 
 	fte.Logger.Success(
 		"ffmpeg_transcoder_engine.success_task",

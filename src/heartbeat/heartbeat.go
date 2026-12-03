@@ -67,11 +67,22 @@ func (hb *Heartbeat) Start(ctx context.Context) {
 		},
 	)
 
+	ticker := time.NewTicker(time.Duration(heartbeatSendInterval) * time.Second)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
+			hb.Logger.Info(
+				"heartbeat",
+				"heartbeat has been stopped",
+				map[string]interface{}{
+					"worker_id":   hb.WorkerId,
+					"worker_type": hb.WorkerType,
+				},
+			)
 			return
-		default:
+		case <-ticker.C:
 
 			if err := hb.Database.SendHeartbeat(hb.WorkerId, hb.WorkerType); err != nil {
 				hb.Logger.Warn(
@@ -83,8 +94,6 @@ func (hb *Heartbeat) Start(ctx context.Context) {
 					},
 				)
 			}
-
-			time.Sleep(time.Duration(heartbeatSendInterval) * time.Second)
 
 			hb.Logger.Debug(
 				"heartbeat",

@@ -22,8 +22,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/spf13/viper"
@@ -32,7 +34,6 @@ import (
 	"openseawave.com/rasbora/internal/database"
 	"openseawave.com/rasbora/internal/filesystem"
 	"openseawave.com/rasbora/internal/logger"
-	"openseawave.com/rasbora/internal/utilities"
 	"openseawave.com/rasbora/src/callbacks"
 	"openseawave.com/rasbora/src/heartbeat"
 	"openseawave.com/rasbora/src/systemradar"
@@ -59,7 +60,9 @@ var (
 	BuildTime = "undefined"
 	GitHash   = "undefined"
 	Support   = "Community Edition"
-	ctx       = context.Background()
+	// ctx is cancelled when the process receives SIGINT or SIGTERM so every
+	// component can stop in a controlled way before the process exits.
+	ctx, cancel = context.WithCancel(context.Background())
 )
 
 // Initializing Rasbora.
@@ -83,6 +86,18 @@ func main() {
 	log.Debug("main", "preloaded components", map[string]interface{}{
 		"active_components": activeComponents,
 	})
+
+	// Handle termination signals so in-flight work (for example a callback
+	// delivery) is returned to its queue instead of being silently dropped.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-signals
+		log.Info("main", "shutdown signal received, stopping components gracefully", map[string]interface{}{
+			"signal": sig.String(),
+		})
+		cancel()
+	}()
 
 	for _, component := range activeComponents {
 
@@ -634,7 +649,6 @@ func _monitorComponent(workerId, workerType string) {
 
 // _startComponent this func used to load and start components.
 func _startComponent(workerId, workerType string, loader func()) {
-	activeComponents := cfg.GetStringSlice("Components.Active")
 
 	wg.Add(1)
 	go func() {
@@ -642,7 +656,11 @@ func _startComponent(workerId, workerType string, loader func()) {
 		defer wg.Done()
 	}()
 
-	if utilities.InSlice(heartbeat.Name, activeComponents) {
+	// Heartbeat is controlled by the Heartbeat.Enabled switch. It is required
+	// for lease based recovery: another node decides that a worker is dead by
+	// looking at its last heartbeat, so every worker must publish one while it
+	// is running.
+	if cfg.GetBool("Heartbeat.Enabled") {
 		wg.Add(1)
 		go _monitorComponent(
 			workerId,
