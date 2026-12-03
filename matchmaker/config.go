@@ -31,6 +31,10 @@ type MatchmakingConfig struct {
 	// CommandBuffer limits pending add/remove commands, not queued players.
 	// Both operations share this buffer, which defaults to 1024 commands.
 	CommandBuffer int
+	// CleanupInterval controls how often pending disconnect cleanup is retried
+	// when the command channel was full during the initial attempt.
+	// Defaults to 250ms. Non-positive values use the default.
+	CleanupInterval time.Duration
 }
 
 // MatchmakingOption customizes the configuration used by NewMatchmaker.
@@ -63,6 +67,17 @@ func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 		roomSize:           cfg.RoomSize,
 		minRoomSize:        cfg.MinRoomSize,
 		partialRoomTimeout: cfg.PartialRoomTimeout,
+		cleanupInterval:    cfg.CleanupInterval,
+		states:             map[*adler.Session]QueueState{},
+		pendingCleanup:     map[*adler.Session]struct{}{},
+		cleanupCh:          make(chan struct{}, 1),
+	}
+
+	// Register disconnect cleanup so a dropped connection cannot leave a stale
+	// queue entry behind. This is an additive listener: it runs alongside, and
+	// does not replace, any HandleDisconnect callback set by the application.
+	if a != nil {
+		a.OnDisconnect(m.handleDisconnect)
 	}
 
 	go m.run()
@@ -76,6 +91,7 @@ func newMatchmakingConfig(opts ...MatchmakingOption) *MatchmakingConfig {
 		MinRoomSize:        0,
 		PartialRoomTimeout: 0,
 		CommandBuffer:      1024,
+		CleanupInterval:    250 * time.Millisecond,
 	}
 
 	for _, opt := range opts {
@@ -102,6 +118,10 @@ func newMatchmakingConfig(opts ...MatchmakingOption) *MatchmakingConfig {
 
 	if cfg.CommandBuffer <= 0 {
 		cfg.CommandBuffer = 1024
+	}
+
+	if cfg.CleanupInterval <= 0 {
+		cfg.CleanupInterval = 250 * time.Millisecond
 	}
 
 	return cfg
@@ -160,5 +180,14 @@ func WithPartialRoomTimeout(timeout time.Duration) MatchmakingOption {
 func WithCommandBuffer(size int) MatchmakingOption {
 	return func(mc *MatchmakingConfig) {
 		mc.CommandBuffer = size
+	}
+}
+
+// WithCleanupInterval sets how often the matchmaker retries disconnect cleanup
+// that could not be scheduled immediately (for example while the command
+// buffer was full). Non-positive values use the default of 250ms.
+func WithCleanupInterval(interval time.Duration) MatchmakingOption {
+	return func(mc *MatchmakingConfig) {
+		mc.CleanupInterval = interval
 	}
 }

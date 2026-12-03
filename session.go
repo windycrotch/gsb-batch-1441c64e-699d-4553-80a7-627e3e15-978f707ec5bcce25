@@ -133,6 +133,16 @@ func (s *Session) isClosed() bool {
 	return s.closed
 }
 
+// IsClosed reports whether the session connection has been closed.
+// Queue managers can use it to detect a session whose disconnect callback
+// has not run yet, or whose cleanup must be retried later.
+func (s *Session) IsClosed() bool {
+	if s == nil {
+		return true
+	}
+	return s.isClosed()
+}
+
 // close marks the session as closed and releases connection resources once.
 func (s *Session) close() {
 	s.mu.Lock()

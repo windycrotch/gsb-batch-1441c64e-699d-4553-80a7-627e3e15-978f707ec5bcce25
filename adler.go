@@ -43,6 +43,10 @@ type Adler struct {
 	rooms      map[string]*Room
 	roomsMu    sync.RWMutex
 	upgrader   *gws.Upgrader
+	// disconnectListeners holds additive disconnect observers (for example the
+	// matchmaker). They run in registration order after HandleDisconnect.
+	disconnectMu        sync.RWMutex
+	disconnectListeners []sessionFunc
 }
 
 // New initializes a ready-to-use Adler instance.
@@ -130,7 +134,33 @@ func (a *Adler) HandleRequest(w http.ResponseWriter, r *http.Request) error {
 	if a.handlers.disconnectHandler != nil {
 		a.handlers.disconnectHandler(session)
 	}
+	a.notifyDisconnect(session)
 	return nil
+}
+
+// OnDisconnect registers an additive disconnect observer. Unlike
+// HandleDisconnect, it does not replace the application callback; all
+// registered listeners are invoked in order after the connection has been
+// closed and removed from any room. This lets subsystems such as the
+// matchmaker clean up their own state without overriding application hooks.
+func (a *Adler) OnDisconnect(fn func(*Session)) {
+	if fn == nil {
+		return
+	}
+
+	a.disconnectMu.Lock()
+	a.disconnectListeners = append(a.disconnectListeners, fn)
+	a.disconnectMu.Unlock()
+}
+
+func (a *Adler) notifyDisconnect(s *Session) {
+	a.disconnectMu.RLock()
+	listeners := a.disconnectListeners
+	a.disconnectMu.RUnlock()
+
+	for _, fn := range listeners {
+		fn(s)
+	}
 }
 
 func (a *Adler) broadcast(msg []byte, messageType gws.Opcode, fn ...func(*Session) bool) error {

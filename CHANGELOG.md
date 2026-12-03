@@ -7,6 +7,26 @@ All notable changes for this project are documented here.
 - [x] Replace gobwas/ws with gws for ~2x throughput improvement and lower memory footprint
 - [ ] Implement matchmaking based on ELO ranking, including configurable ranking buckets and match quality rules.
 
+## Unreleased
+
+### Added
+
+- `Matchmaker.State` (aliases `QueueState`, `Status`), `Stats`, `Snapshot`, `MainQueueLen`, and `WaitingQueueLen` expose whether a player is in the main queue, waiting queue, playing in a room, or left.
+- `QueueState` constants: `QueueStateLeft`, `QueueStateQueued`, `QueueStateWaiting`, `QueueStatePlaying`.
+- `WithCleanupInterval` and `MatchmakingConfig.CleanupInterval` control how often pending disconnect cleanup is retried.
+- `Adler.OnDisconnect` registers additive disconnect listeners that run alongside, not instead of, `HandleDisconnect`.
+- `Session.IsClosed` reports whether a session connection has closed.
+- Tests covering disconnect cleanup for main/waiting/roomed players, FIFO promotion after removals, busy-buffer retries, duplicate enqueue/removal, and re-queue attempts after a match.
+
+### Fixed
+
+- Disconnected players are removed from the main and waiting queues (and from any room) within a bounded time, so they no longer inflate room sizes or hold promotion slots.
+- Room creation now counts only connected sessions; stale closed entries are pruned before matching.
+- A player already matched into a room receives a `QueueError` when re-enqueuing, instead of being silently ignored, and is not re-queued.
+- Disconnect cleanup no longer reports success when the command buffer is busy; the removal is recorded and retried until the player is gone from every queue.
+- A single removal promotes at most one waiting player, and promotion events go only to the promoted player.
+- Duplicate queue entries and duplicate promotion/match events are prevented for repeated operations.
+
 ## 1.6.0
 
 ### Added

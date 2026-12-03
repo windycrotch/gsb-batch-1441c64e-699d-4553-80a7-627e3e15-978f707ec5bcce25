@@ -311,6 +311,37 @@ in the main queue. The worker consumes commands and then updates the main/waitin
 AddToQueue / RemoveFromQueue -> commands (1024 pending commands) -> worker -> player queues
 ```
 
+#### Disconnect cleanup and observable state
+
+The matchmaker registers its own add-only disconnect listener (`Adler.OnDisconnect`),
+so a dropped connection is cleared from the main queue, the waiting queue, or its
+room without replacing your `HandleDisconnect` callback. Cleanup is retried by the
+worker (see `WithCleanupInterval`, default 250ms) whenever the command buffer was
+full; a retry only removes state and never re-enqueues a player. Disconnected
+sessions are also filtered out before rooms are assembled, so they cannot inflate
+room sizes or consume promotion slots.
+
+Operations are idempotent: a duplicate `AddToQueue` returns a `QueueError` instead
+of creating a second entry, a repeated `RemoveFromQueue` is a no-op, and a player
+already in a room receives a `QueueError` ("You are already in a room") instead of
+being silently ignored or re-queued.
+
+Queue membership is observable for operations and diagnostics:
+
+```go
+// QueueStateLeft, QueueStateQueued, QueueStateWaiting, QueueStatePlaying
+state := mm.State(s)          // also mm.QueueState(s) / mm.Status(s)
+stats := mm.Stats()           // MainQueue, WaitingQueue, Playing counts
+snapshot := mm.Snapshot()     // per-session state copy
+```
+
+```text
+QueueStateLeft     -> not queued (never queued, removed, or cleaned up on disconnect)
+QueueStateQueued   -> waiting in the main queue
+QueueStateWaiting  -> parked in the waiting queue (main queue was full)
+QueueStatePlaying  -> matched into a room
+```
+
 ### 8. Close handling
 
 If the client sends a close frame, `HandleClose` receives the close status code and reason.
