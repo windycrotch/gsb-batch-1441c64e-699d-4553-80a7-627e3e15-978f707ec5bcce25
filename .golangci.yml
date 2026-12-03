@@ -1,0 +1,52 @@
+version: "2"
+
+run:
+  timeout: 5m
+  # Worktrees can verify independent changes at the same time.
+  allow-parallel-runners: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - revive
+    - sloglint
+    - unconvert
+  exclusions:
+    generated: lax
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - bodyclose
+      # sqlc's own plural of "quiz" is "quizes"; the forge test pins that rule.
+      - path: cmd/forge/resource_test\.go
+        linters:
+          - misspell
+        text: "quizes"
+      # forge:begin init
+      # `forge new <dir>` writes to the path the user names; that is the point.
+      - path: cmd/forge/init_project\.go
+        linters:
+          - gosec
+        text: "G703:"
+      # forge:end init
+      # Doc comments are present where they add value; do not require one on
+      # every exported identifier (avoids comment noise).
+      - linters:
+          - revive
+        text: "exported:"
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/y0f/gophling/v2

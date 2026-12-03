@@ -1,0 +1,35 @@
+name: Copilot setup steps
+
+# CI calls this workflow so setup changes can be tested before reaching main.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub recognizes this exact job name for Actions-backed agent sessions.
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            tools/lint/go.sum
+      - name: Install pinned development tools
+        run: go run ./cmd/dev bootstrap
+      - name: Download application dependencies
+        run: go mod download
+      - name: Report available prerequisites
+        run: go run ./cmd/dev doctor

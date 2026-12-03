@@ -1,0 +1,150 @@
+package {{.Snake}}
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+
+	"{{.Module}}/internal/auth"
+	api "{{.Module}}/internal/gen/api"
+	db "{{.Module}}/internal/gen/db"
+	{{- if .Idempotency}}
+	"{{.Module}}/internal/idempotency"
+	{{- end}}
+	"{{.Module}}/internal/platform/httpjson"
+	"{{.Module}}/internal/platform/problem"
+)
+
+// Handler adapts HTTP to the {{.Snake}} service. It implements the generated
+// api.ServerInterface for the {{.Snake}} operations.
+type Handler struct {
+	api.Unimplemented // Unrelated resource operations are implemented by the composition root.
+	service           *Service
+	{{- if .Idempotency}}
+	idempotency       *idempotency.Store
+	{{- end}}
+}
+
+func NewHandler(service *Service) *Handler {
+	return &Handler{service: service}
+}
+
+func (h *Handler) List{{.Plural}}(w http.ResponseWriter, r *http.Request, params api.List{{.Plural}}Params) {
+	limit, offset := int32(20), int32(0)
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	if params.Offset != nil {
+		offset = *params.Offset
+	}
+	items, total, err := h.service.List(r.Context(), limit, offset)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	out := api.{{.Pascal}}List{
+		Items:      make([]api.{{.Pascal}}, 0, len(items)),
+		Pagination: api.Pagination{Limit: limit, Offset: offset, Total: total},
+	}
+	for _, item := range items {
+		out.Items = append(out.Items, toResponse(item))
+	}
+	httpjson.Write(w, http.StatusOK, out)
+}
+
+func (h *Handler) Create{{.Pascal}}(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		httpjson.BodyError(w, r, err, "cannot read request body")
+		return
+	}
+	var input api.{{.Pascal}}Input
+	if err := json.Unmarshal(body, &input); err != nil {
+		problem.Status(w, r, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	actor, _ := auth.PrincipalFrom(r.Context())
+	in := inputFromAPI(input)
+	{{- if .Idempotency}}
+
+	if key := r.Header.Get("Idempotency-Key"); h.idempotency != nil && key != "" {
+		h.createIdempotent(w, r, actor, in, body, key)
+		return
+	}
+	{{- end}}
+	created, err := h.service.Create(r.Context(), actor, in)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeCreated(w, created)
+}
+
+func writeCreated(w http.ResponseWriter, created db.{{.Pascal}}) {
+	w.Header().Set("Location", "/v1/{{.Table}}/"+created.ID.String())
+	httpjson.Write(w, http.StatusCreated, toResponse(created))
+}
+
+func (h *Handler) Get{{.Pascal}}(w http.ResponseWriter, r *http.Request, id api.{{.Pascal}}ID) {
+	found, err := h.service.Get(r.Context(), id)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpjson.Write(w, http.StatusOK, toResponse(found))
+}
+
+func (h *Handler) Update{{.Pascal}}(w http.ResponseWriter, r *http.Request, id api.{{.Pascal}}ID) {
+	var input api.{{.Pascal}}Input
+	// The router's SingleJSONDocument middleware has already rejected bodies
+	// with trailing data after the JSON document.
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		httpjson.BodyError(w, r, err, "invalid JSON body")
+		return
+	}
+	actor, _ := auth.PrincipalFrom(r.Context())
+	updated, err := h.service.Update(r.Context(), actor, id, inputFromAPI(input))
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpjson.Write(w, http.StatusOK, toResponse(updated))
+}
+
+func (h *Handler) Delete{{.Pascal}}(w http.ResponseWriter, r *http.Request, id api.{{.Pascal}}ID) {
+	actor, _ := auth.PrincipalFrom(r.Context())
+	if err := h.service.Delete(r.Context(), actor, id); err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		problem.Status(w, r, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrNotFound):
+		problem.Status(w, r, http.StatusNotFound, "{{.Snake}} not found")
+	case errors.Is(err, ErrForbidden):
+		problem.Status(w, r, http.StatusForbidden, "you do not have permission to perform this action")
+	default:
+		slog.ErrorContext(r.Context(), "{{.Snake}} handler error", slog.Any("error", err))
+		problem.Status(w, r, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func toResponse(w db.{{.Pascal}}) api.{{.Pascal}} {
+	return api.{{.Pascal}}{
+		Id:        w.ID,
+		Name:      w.Name,
+		CreatedAt: w.CreatedAt,
+		UpdatedAt: w.UpdatedAt,
+	}
+}
+
+func inputFromAPI(in api.{{.Pascal}}Input) Input {
+	return Input{Name: in.Name}
+}
