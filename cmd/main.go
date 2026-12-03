@@ -229,17 +229,22 @@ func main() {
 	// The manager handles the main event loop, healthchecks, requests
 	// for the console/metrics, sets up BGP sessions, etc.
 	manager := vc5.Manager{
-		Balancer:    balancer,
-		Logs:        logs,
-		Learn:       *learn,                  // Number of seconds to wait before advertising any VIPs
-		NAT:         nat(client),             // We use a NAT method and a custom probe function
-		Prober:      prober(client, monitor), // to run checks from the inside network namespace
-		RouterID:    routerID,                // BGP router ID to use to speak to peers
-		WebRoot:     *webroot,                // Serve static files from this directory
-		WebListener: webListener,             // Listen for incoming web connections if not nil
-		BGPLoopback: uint16(*asn),            // If non-zero then loopback BGP is enabled
-		Interval:    2,                       // Delay in seconds between updating statistics
-		HardFail:    *hardfail,               // Exit if apply (not load) of config fails, when set
+		Balancer:      balancer,
+		Logs:          logs,
+		Learn:         *learn,                  // Number of seconds to wait before advertising any VIPs
+		NAT:           nat(client),             // We use a NAT method and a custom probe function
+		Prober:        prober(client, monitor), // to run checks from the inside network namespace
+		RouterID:      routerID,                // BGP router ID to use to speak to peers
+		WebRoot:       *webroot,                // Serve static files from this directory
+		WebListener:   webListener,             // Listen for incoming web connections if not nil
+		BGPLoopback:   uint16(*asn),            // If non-zero then loopback BGP is enabled
+		Interval:      2,                       // Delay in seconds between updating statistics
+		HardFail:      *hardfail,               // Exit if apply (not load) of config fails, when set
+		ConfigPath:    file,                    // Re-read this file when a reload signal is received
+		ShutdownDelay: 2 * time.Second,         // Let RIB withdrawals propagate before closing BGP
+		ApplyPrefixes: func(v4 map[uint16]netip.Prefix, v6 map[uint16]netip.Prefix) error {
+			return client.SetConfig(xvs.Config{IPv4VLANs: v4, IPv6VLANs: v6})
+		},
 	}
 
 	if err := manager.Manage(ctx, config); err != nil {
@@ -251,32 +256,44 @@ func main() {
 	// were restarted by the service manager
 	logs.Alert(vc5.ALERT, FACILITY, "initialised", KV{}, "Initialised")
 
-	// We now wait for signals to tell us to reload the configuration file or exit
+	// We now wait for signals to tell us to reload the configuration
+	// file or exit. Reloads are serialised by the manager: at most one
+	// switch is ever in flight and further signals are coalesced into a
+	// single follow-up switch.
 	sig := make(chan os.Signal, 10)
-	signal.Notify(sig, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+
+	shutdownContext := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 30*time.Second)
+	}
 
 	for {
 		switch <-sig {
-		case syscall.SIGINT:
-			fallthrough
-		case syscall.SIGUSR2:
+		case syscall.SIGHUP, syscall.SIGINT, syscall.SIGUSR2:
 			logs.Alert(vc5.NOTICE, FACILITY, "reload", KV{}, "Reload signal received")
-			conf, err := vc5.Load(file)
-			if err == nil {
-				config = conf
-				c := xvs.Config{IPv4VLANs: config.Prefixes(), IPv6VLANs: config.Prefixes6()}
-				err := client.SetConfig(c)
-				log.Println(err)
-				manager.Configure(conf)
+
+			rctx, cancel := shutdownContext()
+			err := manager.Reload(rctx)
+			cancel()
+
+			if err != nil {
+				logs.Alert(vc5.ALERT, FACILITY, "config", KV{"error.message": err.Error()},
+					"Reload failed, previous configuration retained: "+err.Error())
 			} else {
-				text := "Couldn't load config file " + file + " :" + err.Error()
-				logs.Alert(vc5.ALERT, FACILITY, "config", KV{"file.path": file, "error.message": err.Error()}, text)
+				logs.Alert(vc5.NOTICE, FACILITY, "reload", KV{}, "Reload completed")
 			}
 
-		case syscall.SIGTERM:
-			fallthrough
-		case syscall.SIGQUIT:
-			logs.Alert(vc5.ALERT, FACILITY, "exiting", KV{}, "Exiting")
+		case syscall.SIGTERM, syscall.SIGQUIT:
+			logs.Alert(vc5.ALERT, FACILITY, "exiting", KV{}, "Exiting signal received")
+
+			// Stop accepting reloads, let any in-flight switch finish
+			// (including rollback), withdraw the RIB and close BGP.
+			sctx, cancel := shutdownContext()
+			if err := manager.Shutdown(sctx); err != nil {
+				logs.Alert(vc5.ALERT, FACILITY, "exiting", KV{"error.message": err.Error()},
+					"Error during shutdown: "+err.Error())
+			}
+			cancel()
 			return
 		}
 	}

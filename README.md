@@ -135,10 +135,17 @@ tagged release (or, of course, you can build your own JSON config
 however you prefer).
 
 If you update the YAML config file and regenerate the JSON (`make
-config.json`) you can reload the new configuration by sending an a
-SIGINT (Ctrl-C) or SIGUSR2 to the process. SIGQUIT (Ctrl-\\) or SIGTERM
-will cause the process to gracefully shut down BGP connections and
-exit.
+config.json`) you can reload the new configuration by sending a SIGHUP,
+SIGINT (Ctrl-C) or SIGUSR2 to the process. Each reload is an atomic
+switch: the new configuration is parsed and validated before anything in
+the running system is touched; if applying it fails, the previous
+configuration is restored in full and the data plane, BGP RIB and the
+`/config.json`, `/status.json` and `/metrics` interfaces never present a
+half-switched generation. Multiple reload signals arriving while a switch
+is in flight are coalesced into a single follow-up switch. SIGQUIT
+(Ctrl-\\) or SIGTERM stop accepting new reloads, wait for any in-flight
+switch (including a rollback) to finish, withdraw the advertised RIB,
+close the BGP connections and then exit.
 
 A more complex example with an LACP bonded ethernet device consisting
 of two (10Gbps Intel X520 on my test server) interfaces, with native

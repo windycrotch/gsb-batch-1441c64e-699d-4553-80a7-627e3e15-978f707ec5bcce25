@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/davidcoles/bgp"
@@ -50,13 +51,36 @@ type Manager struct {
 	Prober      func(netip.Addr, netip.Addr, Check) (bool, string)
 	RouterID    [4]byte
 	WebListener net.Listener
-	Interval    uint8
-	Learn       uint
+	// HTTPMux receives the status/configuration/metrics handlers. When
+	// nil the package-default mux (http.DefaultServeMux) is used.
+	HTTPMux  *http.ServeMux
+	Interval uint8
+	Learn    uint
 
 	Address netip.Addr
 	SNI     bool
 
 	HardFail bool
+
+	// ConfigPath is the configuration file re-read on a reload signal.
+	ConfigPath string
+
+	// ApplyPrefixes, if set, programmes the data-plane VLAN prefixes
+	// (xvs client) during each switch and rollback.
+	ApplyPrefixes func(v4 map[uint16]netip.Prefix, v6 map[uint16]netip.Prefix) error
+
+	// OnRIB, if set, is called with every RIB update handed to the BGP
+	// pool (including the nil withdrawal at shutdown). Test/observability
+	// seam; production code may leave it nil.
+	OnRIB func(rib []netip.Addr)
+
+	// ShutdownDelay is how long the RIB withdrawal is left propagating
+	// before BGP sessions are closed.
+	ShutdownDelay time.Duration
+
+	// RIBMatureDelay is how long a VIP must remain healthy before its
+	// route is advertised in the RIB. Zero means the default (5 seconds).
+	RIBMatureDelay time.Duration
 
 	pool     *bgp.Pool
 	mutex    sync.Mutex
@@ -64,6 +88,19 @@ type Manager struct {
 	summary  Summary
 	vip      map[netip.Addr]state
 	rib      []netip.Addr
+	oldStats map[Instance]Stats
+
+	// configVersion is the configuration generation. It is guarded by
+	// mutex and bumped as the final step of an applied switch while the
+	// mutex is held, so every status endpoint reading under that same
+	// mutex observes a version consistent with the state it returns.
+	configVersion uint64
+	initialised   atomic.Bool
+
+	reload          *reloadCoordinator
+	cancel          context.CancelFunc
+	bgpDone         chan struct{}
+	directorStopped atomic.Bool
 }
 
 type Check = mon.Check
@@ -139,9 +176,16 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
-	old := map[Instance]Stats{}
+	m.oldStats = map[Instance]Stats{}
 	m.vip = map[netip.Addr]state{}
-	m.summary, m.services, old = serviceStatus(m.config, m.Balancer, m.Director, nil)
+	m.summary, m.services, m.oldStats = serviceStatus(m.config, m.Balancer, m.Director, nil)
+	m.rib = adjRIBOut(m.vip, false, m.ribMatureDelay())
+	m.configVersion = 1
+
+	// Derived context used to stop the background goroutines on shutdown.
+	bgctx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.bgpDone = make(chan struct{})
 
 	// Collect stats
 	go func() {
@@ -158,12 +202,13 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		for {
 			var summary Summary
 			m.mutex.Lock()
-			summary, m.services, old = serviceStatus(m.config, m.Balancer, m.Director, old)
+			old := m.oldStats
+			summary, m.services, m.oldStats = serviceStatus(m.config, m.Balancer, m.Director, old)
 			m.summary.Update(summary, start)
 			m.mutex.Unlock()
 			select {
 			case <-ticker.C:
-			case <-ctx.Done():
+			case <-bgctx.Done():
 				return
 			}
 		}
@@ -171,40 +216,36 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 
 	// advertise VIPs via BGP
 	go func() {
+		defer close(m.bgpDone)
+
 		timer := time.NewTimer(learn * time.Second)
 		ticker := time.NewTicker(5 * time.Second)
 		services := m.Director.Status()
 
+		shutdownDelay := m.ShutdownDelay
+		if shutdownDelay == 0 {
+			shutdownDelay = 2 * time.Second
+		}
+
 		defer func() {
 			ticker.Stop()
 			timer.Stop()
-			m.pool.RIB(nil)
-			time.Sleep(2 * time.Second)
+			// Withdraw every advertised route before tearing down the
+			// sessions, giving peers time to propagate the withdrawal.
+			m.publishRIB(nil)
+			time.Sleep(shutdownDelay)
 			m.pool.Close()
 		}()
 
-		var initialised bool
 		for {
 			select {
-			case <-ctx.Done(): // shuting down
+			case <-bgctx.Done(): // shuting down
 				return
 			case <-ticker.C: // check for matured VIPs
-				//m.mutex.Lock()
-				//vipmap = VipLog(director.Status(), vipmap, config.Priorities(), logs)
-				//m.mutex.Unlock()
 			case <-m.Director.C: // a backend has changed state
 				m.mutex.Lock()
 				services = m.Director.Status()
-				var manifests []Manifest
-				for _, s := range services {
-					key := Service{Address: s.Address, Port: s.Port, Protocol: Protocol(s.Protocol)}
-					service, ok := m.config.Services[key]
-
-					if ok {
-						//manifests = append(manifests, Manifest(s))
-						manifests = append(manifests, toManifest(s, service))
-					}
-				}
+				manifests := m.manifestsForConfigLocked(m.config)
 				err := m.Balancer.Configure(manifests)
 				m.mutex.Unlock()
 				if err != nil {
@@ -220,17 +261,24 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 
 			case <-timer.C:
 				m.Logs.Alert(NOTICE, F, "learn-timer-expired", KV{}, "Learn timer expired")
-				initialised = true
+				m.initialised.Store(true)
 			}
 
+			var rib []netip.Addr
 			m.mutex.Lock()
-			m.vip = vipState(services, m.vip, m.config.Priorities(), m.Logs, initialised)
-			m.rib = adjRIBOut(m.vip, initialised)
+			m.vip = vipState(services, m.vip, m.config.Priorities(), m.Logs, m.initialised.Load())
+			m.rib = adjRIBOut(m.vip, m.initialised.Load(), m.ribMatureDelay())
+			rib = append([]netip.Addr(nil), m.rib...)
 			m.mutex.Unlock()
 
-			m.pool.RIB(m.rib)
+			m.publishRIB(rib)
 		}
 	}()
+
+	// Serialise configuration switches: at most one in flight, further
+	// signals coalesced into a single follow-up switch.
+	m.reload = newReloadCoordinator(m)
+	m.reload.start()
 
 	static := http.FS(STATIC)
 	var fs http.FileSystem
@@ -241,7 +289,12 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		fs = http.FileSystem(http.Dir(webroot))
 	}
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux := m.HTTPMux
+	if mux == nil {
+		mux = http.DefaultServeMux
+	}
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 
 		if fs != nil {
 			file := r.URL.Path
@@ -260,7 +313,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		http.FileServer(static).ServeHTTP(w, r)
 	})
 
-	http.HandleFunc("/log/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/log/", func(w http.ResponseWriter, r *http.Request) {
 
 		start, _ := strconv.ParseUint(r.URL.Path[5:], 10, 64)
 		logs := m.Logs.Get(start)
@@ -274,7 +327,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		w.Write([]byte("\n"))
 	})
 
-	http.HandleFunc("/build.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/build.json", func(w http.ResponseWriter, r *http.Request) {
 		info, ok := debug.ReadBuildInfo()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -291,7 +344,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		w.Write([]byte("\n"))
 	})
 
-	http.HandleFunc("/cue.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/cue.json", func(w http.ResponseWriter, r *http.Request) {
 		js, err := m.Cue()
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -302,7 +355,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		w.Write([]byte("\n"))
 	})
 
-	http.HandleFunc("/status.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/status.json", func(w http.ResponseWriter, r *http.Request) {
 		js, err := m.JSONStatus()
 
 		if err != nil {
@@ -314,7 +367,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		w.Write(js)
 	})
 
-	http.HandleFunc("/status.json.gz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/status.json.gz", func(w http.ResponseWriter, r *http.Request) {
 		js, err := m.JSONStatus()
 
 		if err != nil {
@@ -334,9 +387,17 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 		w.Write(b.Bytes())
 	})
 
-	http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 
 		types, metrics := m.Balancer.Metrics()
+
+		// Snapshot the generation and all derived metrics under a single
+		// lock acquisition so the reported version and the data describing
+		// it can never straddle a reload.
+		m.mutex.Lock()
+		version := m.configVersion
+		lines := Prometheus("vc5", m.services, m.summary, m.vip)
+		m.mutex.Unlock()
 
 		w.Header().Set("Content-Type", "text/plain")
 
@@ -344,7 +405,11 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 			w.Write([]byte(fmt.Sprintf("# TYPE xvs_%s\n", n)))
 		}
 
-		w.Write([]byte(strings.Join(m.Prometheus("vc5"), "\n") + "\n"))
+		// Expose the configuration generation so /metrics can be
+		// correlated with /config.json and /status.json.
+		w.Write([]byte(fmt.Sprintf("# TYPE vc5_config_version gauge\nvc5_config_version %d\n", version)))
+
+		w.Write([]byte(strings.Join(lines, "\n") + "\n"))
 
 		for _, m := range metrics {
 			w.Write([]byte(fmt.Sprintln("xvs_" + m)))
@@ -352,11 +417,29 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 
 	})
 
-	http.HandleFunc("/config.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/config.json", func(w http.ResponseWriter, r *http.Request) {
 		m.mutex.Lock()
-		js, err := json.MarshalIndent(m.config, " ", " ")
+		js, err := json.MarshalIndent(struct {
+			Version uint64 `json:"version"`
+			Config
+		}{
+			Version: m.configVersion,
+			Config:  *m.config,
+		}, " ", " ")
 		m.mutex.Unlock()
 
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(js)
+		w.Write([]byte("\n"))
+	})
+
+	mux.HandleFunc("/reload.json", func(w http.ResponseWriter, r *http.Request) {
+		info := m.ReloadInfo()
+		js, err := json.MarshalIndent(info, " ", " ")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -370,7 +453,7 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 	if listener != nil {
 		go func() {
 			for {
-				server := http.Server{}
+				server := http.Server{Handler: mux}
 				err := server.Serve(listener)
 				m.Logs.Alert(ALERT, F, "webserver", KV{"error.message": err.Error()}, "Webserver exited: "+err.Error())
 				time.Sleep(10 * time.Second)
@@ -379,15 +462,6 @@ func (m *Manager) Manage(ctx context.Context, cfg *Config) error {
 	}
 
 	return nil
-}
-
-func (m *Manager) Configure(config *Config) {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	m.Director.Configure(config.Parse())
-	m.pool.Configure(config.Bgp(m.BGPLoopback, false))
-	m.Logs.Configure(config.LoggingConfig())
-	m.config = config
 }
 
 func (m *Manager) Cue() ([]byte, error) {
@@ -399,7 +473,7 @@ func (m *Manager) Cue() ([]byte, error) {
 func (m *Manager) JSONStatus() ([]byte, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	return jsonStatus(m.summary, m.services, m.vip, m.pool, m.rib, m.Logs.Stats())
+	return jsonStatus(m.configVersion, m.summary, m.services, m.vip, m.pool, m.rib, m.Logs.Stats())
 }
 
 func (m *Manager) Prometheus(s string) []string {
@@ -408,8 +482,9 @@ func (m *Manager) Prometheus(s string) []string {
 	return Prometheus(s, m.services, m.summary, m.vip)
 }
 
-func jsonStatus(summary Summary, services servicemap, vips map[netip.Addr]state, pool *bgp.Pool, rib []netip.Addr, logstats LogStats) ([]byte, error) {
+func jsonStatus(version uint64, summary Summary, services servicemap, vips map[netip.Addr]state, pool *bgp.Pool, rib []netip.Addr, logstats LogStats) ([]byte, error) {
 	return json.MarshalIndent(struct {
+		Version  uint64                `json:"version"`
 		Summary  Summary               `json:"summary"`
 		Services servicemap            `json:"services"`
 		BGP      map[string]bgp.Status `json:"bgp"`
@@ -417,6 +492,7 @@ func jsonStatus(summary Summary, services servicemap, vips map[netip.Addr]state,
 		RIB      []netip.Addr          `json:"rib"`
 		Logging  LogStats              `json:"logging"`
 	}{
+		Version:  version,
 		Summary:  summary,
 		Services: services,
 		BGP:      pool.Status(),
@@ -491,9 +567,16 @@ func checkLog(instance mon.Instance, status bool, diagnostic string, check strin
 	return r
 }
 
-func adjRIBOut(vip map[netip.Addr]state, initialised bool) (r []netip.Addr) {
+func (m *Manager) ribMatureDelay() time.Duration {
+	if m.RIBMatureDelay > 0 {
+		return m.RIBMatureDelay
+	}
+	return 5 * time.Second
+}
+
+func adjRIBOut(vip map[netip.Addr]state, initialised bool, matureAfter time.Duration) (r []netip.Addr) {
 	for v, s := range vip {
-		if initialised && s.up && time.Now().Sub(s.time) > time.Second*5 {
+		if initialised && s.up && time.Now().Sub(s.time) > matureAfter {
 			r = append(r, v)
 		}
 	}
