@@ -2,108 +2,42 @@ package internal
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 
-	"github.com/IBM/sarama"
-	"github.com/rasadov/EcommerceAPI/payment/models"
-	"github.com/rasadov/EcommerceAPI/pkg/kafka"
+	psync "github.com/rasadov/EcommerceAPI/payment/sync"
+	"github.com/rasadov/EcommerceAPI/pkg/kafka/stream"
 )
 
+// EventConsumer runs the product-events stream with idempotent, recoverable
+// processing. All durability guarantees live in the stream runner and the
+// processor/ledger; this type only wires them together and owns the lifecycle.
 type EventConsumer struct {
-	consumer sarama.Consumer
-	service  Service
+	source    stream.MessageSource
+	processor *psync.Processor
+	topic     string
 }
 
-func NewEventConsumer(consumer sarama.Consumer, service Service) *EventConsumer {
+// NewEventConsumer builds the consumer around a message source (sarama in
+// production, an in-memory source in tests), the durable event ledger and the
+// retry-safe product synchronisation service.
+func NewEventConsumer(source stream.MessageSource, ledger psync.Ledger, productService psync.ProductSyncService, topic string) *EventConsumer {
 	return &EventConsumer{
-		consumer: consumer,
-		service:  service,
+		source:    source,
+		processor: psync.NewProcessor(ledger, productService),
+		topic:     topic,
 	}
 }
 
-func (ec *EventConsumer) GetConsumer() sarama.Consumer {
-	return ec.consumer
+// Start blocks while consuming until ctx is cancelled. On cancellation it
+// stops pulling new messages, lets in-flight work finish or hands it back by
+// leaving the offset uncommitted, flushes committed offsets and returns.
+func (ec *EventConsumer) Start(ctx context.Context) error {
+	log.Printf("Product event consumer starting; topic=%s", ec.topic)
+	return stream.Run(ctx, ec.source, ec.topic, ec.processor.HandleMessage)
 }
 
-func (ec *EventConsumer) StartProductEventsConsumer(ctx context.Context) error {
-	return kafka.StartEventsConsumer(ctx, ec, "product_events", ec.handleProductEvent)
-}
-
-func (ec *EventConsumer) handleProductEvent(partition int32, pc sarama.PartitionConsumer) {
-	for {
-		select {
-		case message := <-pc.Messages():
-			if message == nil {
-				continue
-			}
-
-			var event models.ProductEvent
-			if err := json.Unmarshal(message.Value, &event); err != nil {
-				log.Printf("Failed to unmarshal product event: %v", err)
-				continue
-			}
-
-			switch event.Type {
-			case "product_created":
-				ec.handleProductCreated(event)
-			case "product_updated":
-				ec.handleProductUpdated(event)
-			case "product_deleted":
-				ec.handleProductDeleted(event)
-			default:
-				log.Printf("Unknown event type: %s", event.Type)
-			}
-
-		case err := <-pc.Errors():
-			if err != nil {
-				log.Printf("Kafka consumer error: %v", err)
-			}
-		}
-	}
-}
-
-func (ec *EventConsumer) handleProductCreated(event models.ProductEvent) {
-	if event.Data.ProductID == nil || event.Data.Name == nil || event.Data.Price == nil {
-		log.Printf("Invalid product created event: missing required fields")
-		return
-	}
-
-	log.Printf("Payment service received product created event: ID=%s, Name=%s, Price=%.2f",
-		*event.Data.ProductID, *event.Data.Name, *event.Data.Price)
-
-	ctx := context.Background()
-	err := ec.service.RegisterProduct(ctx, *event.Data.Name, int64(*event.Data.Price*100), "", *event.Data.ProductID)
-	if err != nil {
-		log.Printf("Failed to register product with payment provider: %v", err)
-	}
-}
-
-func (ec *EventConsumer) handleProductUpdated(event models.ProductEvent) {
-	if event.Data.ProductID == nil {
-		log.Printf("Invalid product updated event: missing product ID")
-		return
-	}
-
-	log.Printf("Payment service received product updated event: ID=%s", *event.Data.ProductID)
-	ctx := context.Background()
-	err := ec.service.UpdateProduct(ctx, *event.Data.ProductID, *event.Data.Name, int64(*event.Data.Price*100))
-	if err != nil {
-		log.Printf("Failed to update product with payment provider: %v", err)
-	}
-}
-
-func (ec *EventConsumer) handleProductDeleted(event models.ProductEvent) {
-	if event.Data.ProductID == nil {
-		log.Printf("Invalid product deleted event: missing product ID")
-		return
-	}
-
-	log.Printf("Payment service received product deleted event: ID=%s", *event.Data.ProductID)
-
-	ctx := context.Background()
-	err := ec.service.DeleteProduct(ctx, *event.Data.ProductID)
-	if err != nil {
-		log.Printf("Failed to delete product with payment provider: %v", err)
-	}
+// HandleMessage exposes the processor entry point for tests that drive the
+// processor directly without a broker.
+func (ec *EventConsumer) HandleMessage(ctx context.Context, msg *stream.Message) error {
+	return ec.processor.HandleMessage(ctx, msg)
 }

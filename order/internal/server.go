@@ -186,11 +186,20 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 }
 
 func (server *grpcServer) UpdateOrderStatus(ctx context.Context, request *pb.UpdateOrderStatusRequest) (*emptypb.Empty, error) {
-	err := server.service.UpdateOrderPaymentStatus(ctx, request.OrderId, request.Status)
-
+	outcome, err := server.service.UpdateOrderPaymentStatus(ctx, request.OrderId, request.Status)
 	if err != nil {
 		log.Println("Error updating order status", err)
 		return nil, err
+	}
+
+	// Both noop replays and rejected terminal overwrites are acknowledged as
+	// success: from the caller's perspective the order is in the correct state
+	// and retrying the callback would not change anything.
+	switch outcome {
+	case PaymentStatusNoop:
+		log.Printf("Idempotent order status callback orderId=%d status=%s", request.OrderId, request.Status)
+	case PaymentStatusRejected:
+		log.Printf("Ignored stale order status callback orderId=%d status=%s", request.OrderId, request.Status)
 	}
 
 	return &emptypb.Empty{}, nil

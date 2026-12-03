@@ -13,7 +13,10 @@ import (
 type Service interface {
 	PostOrder(ctx context.Context, accountID uint64, totalPrice float64, products []*models.OrderedProduct) (*models.Order, error)
 	GetOrdersForAccount(ctx context.Context, accountID uint64) ([]*models.Order, error)
-	UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error
+	// UpdateOrderPaymentStatus applies the payment state machine. Replaying the
+	// same status yields PaymentStatusNoop and no write; a callback that would
+	// overwrite a terminal order yields PaymentStatusRejected.
+	UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) (PaymentStatusOutcome, error)
 	GetProducer() sarama.AsyncProducer
 }
 
@@ -69,6 +72,26 @@ func (service orderService) GetOrdersForAccount(ctx context.Context, accountID u
 	return service.repository.GetOrdersForAccount(ctx, accountID)
 }
 
-func (service orderService) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, paymnetStatus string) error {
-	return service.repository.UpdateOrderPaymentStatus(ctx, orderId, paymnetStatus)
+func (service orderService) UpdateOrderPaymentStatus(
+	ctx context.Context,
+	orderId uint64,
+	paymentStatus string,
+) (PaymentStatusOutcome, error) {
+	outcome, err := service.repository.UpdateOrderPaymentStatus(ctx, orderId, paymentStatus)
+	if err != nil {
+		return outcome, err
+	}
+
+	switch outcome {
+	case PaymentStatusNoop:
+		// Idempotent replay: acknowledge success without any side effect.
+		log.Printf("Payment status replay treated as noop orderId=%d status=%s", orderId, paymentStatus)
+	case PaymentStatusRejected:
+		// Late/replayed callback for an already terminal order: the stored
+		// status wins. Acknowledge so the payment side does not keep retrying.
+		log.Printf("Payment status rejected for terminal order orderId=%d incoming=%s", orderId, paymentStatus)
+	case PaymentStatusUpdated:
+		log.Printf("Payment status updated orderId=%d status=%s", orderId, paymentStatus)
+	}
+	return outcome, nil
 }

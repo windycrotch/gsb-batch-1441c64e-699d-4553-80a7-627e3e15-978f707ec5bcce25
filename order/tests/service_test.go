@@ -27,9 +27,9 @@ func (m *MockRepository) GetOrdersForAccount(ctx context.Context, accountId uint
 	return args.Get(0).([]*models.Order), args.Error(1)
 }
 
-func (m *MockRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error {
+func (m *MockRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) (internal.PaymentStatusOutcome, error) {
 	args := m.Called(ctx, orderId, status)
-	return args.Error(0)
+	return args.Get(0).(internal.PaymentStatusOutcome), args.Error(1)
 }
 
 func (m *MockRepository) Close() {}
@@ -166,11 +166,13 @@ func TestOrderService_UpdateOrderPaymentStatus(t *testing.T) {
 		orderID := uint64(1)
 		status := "paid"
 
-		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(nil).Once()
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).
+			Return(internal.PaymentStatusUpdated, nil).Once()
 
-		err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+		outcome, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
 
 		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusUpdated, outcome)
 		mockRepo.AssertExpectations(t)
 	})
 
@@ -178,12 +180,41 @@ func TestOrderService_UpdateOrderPaymentStatus(t *testing.T) {
 		orderID := uint64(1)
 		status := "failed"
 
-		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).Return(errors.New("update failed")).Once()
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).
+			Return(internal.PaymentStatusOutcome(0), errors.New("update failed")).Once()
 
-		err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+		_, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
 
 		assert.Error(t, err)
 		assert.Equal(t, "update failed", err.Error())
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Repeated status is a noop with no error", func(t *testing.T) {
+		orderID := uint64(2)
+		status := "paid"
+
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).
+			Return(internal.PaymentStatusNoop, nil).Once()
+
+		outcome, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+
+		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusNoop, outcome)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Stale status on terminal order is rejected", func(t *testing.T) {
+		orderID := uint64(3)
+		status := "failed"
+
+		mockRepo.On("UpdateOrderPaymentStatus", ctx, orderID, status).
+			Return(internal.PaymentStatusRejected, nil).Once()
+
+		outcome, err := service.UpdateOrderPaymentStatus(ctx, orderID, status)
+
+		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusRejected, outcome)
 		mockRepo.AssertExpectations(t)
 	})
 }

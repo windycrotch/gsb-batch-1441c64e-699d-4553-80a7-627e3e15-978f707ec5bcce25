@@ -2,17 +2,41 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"log"
 
 	"github.com/rasadov/EcommerceAPI/order/models"
 	"gorm.io/gorm"
 )
 
+// Outcome of applying a payment status update against the current order state.
+type PaymentStatusOutcome int
+
+const (
+	// PaymentStatusUpdated: the order was in a non-terminal state and its
+	// payment_status was changed to the incoming value.
+	PaymentStatusUpdated PaymentStatusOutcome = iota
+	// PaymentStatusNoop: the order already carried exactly this status; nothing
+	// was written.
+	PaymentStatusNoop
+	// PaymentStatusRejected: the order is already terminal; the late or
+	// replayed status was not allowed to overwrite it.
+	PaymentStatusRejected
+	// PaymentStatusOrderMissing: no order with the given ID exists.
+	PaymentStatusOrderMissing
+)
+
+// ErrOrderNotFound is returned when an update targets a non-existent order.
+var ErrOrderNotFound = errors.New("order not found")
+
 type Repository interface {
 	Close()
 	PutOrder(ctx context.Context, order *models.Order) error
 	GetOrdersForAccount(ctx context.Context, accountId uint64) ([]*models.Order, error)
-	UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error
+	// UpdateOrderPaymentStatus applies the payment state machine atomically:
+	// terminal orders are never overwritten and repeating the same status does
+	// not perform a write.
+	UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) (PaymentStatusOutcome, error)
 }
 
 type postgresRepository struct {
@@ -93,8 +117,68 @@ func (repository *postgresRepository) GetOrdersForAccount(ctx context.Context, a
 	return orders, nil
 }
 
-func (repository *postgresRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error {
-	return repository.db.WithContext(ctx).Model(&models.Order{}).
+// UpdateOrderPaymentStatus enforces the payment state machine with a single
+// conditional statement so concurrent callbacks cannot interleave a read and a
+// write:
+//
+//   - payment_status = ?        -> the new value
+//   - payment_status <> ?       -> skip when the same status is replayed (noop)
+//   - payment_status NOT IN (...) -> skip when the order is already terminal
+//
+// The terminal set is expanded with COALESCE-style emptiness handling by simply
+// excluding the known terminal values; an empty/NULL payment_status always
+// accepts an update.
+func (repository *postgresRepository) UpdateOrderPaymentStatus(
+	ctx context.Context,
+	orderId uint64,
+	status string,
+) (PaymentStatusOutcome, error) {
+	terminal := terminalStatusValues()
+
+	result := repository.db.WithContext(ctx).
+		Model(&models.Order{}).
 		Where("id = ?", orderId).
-		Update("payment_status", status).Error
+		Where("COALESCE(payment_status, '') <> ?", status).
+		Where("COALESCE(payment_status, '') NOT IN ?", terminal).
+		Update("payment_status", status)
+
+	if result.Error != nil {
+		return 0, result.Error
+	}
+
+	if result.RowsAffected > 0 {
+		return PaymentStatusUpdated, nil
+	}
+
+	// No row changed: distinguish a missing order, a noop replay and a
+	// rejected terminal overwrite.
+	var current string
+	err := repository.db.WithContext(ctx).
+		Model(&models.Order{}).
+		Select("payment_status").
+		Where("id = ?", orderId).
+		Take(&current).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return PaymentStatusOrderMissing, ErrOrderNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	if current == status {
+		return PaymentStatusNoop, nil
+	}
+	return PaymentStatusRejected, nil
+}
+
+// terminalStatusValues returns the concrete status strings that must never be
+// overwritten, sourced from the domain model so the rule lives in one place.
+func terminalStatusValues() []string {
+	return []string{
+		string(models.PaymentPaid),
+		string(models.PaymentSuccess),
+		string(models.PaymentFailed),
+		string(models.PaymentFailure),
+		string(models.PaymentRefunded),
+	}
 }

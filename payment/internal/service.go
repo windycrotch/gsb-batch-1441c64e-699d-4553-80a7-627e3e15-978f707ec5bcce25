@@ -166,6 +166,19 @@ func (d *paymentService) HandlePaymentWebhook(ctx context.Context, w http.Respon
 		return nil, err
 	}
 
+	// Idempotency: a replayed webhook carries the same provider payment id. If
+	// the transaction is already recorded in the same status, acknowledge it
+	// without another write or downstream side effect.
+	if updatedTransaction.PaymentId != "" {
+		existing, lookupErr := d.paymentRepository.GetTransactionByPaymentID(ctx, updatedTransaction.PaymentId)
+		switch {
+		case lookupErr == nil && existing != nil && existing.Status == updatedTransaction.Status:
+			return existing, nil
+		case lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound):
+			return nil, lookupErr
+		}
+	}
+
 	err = d.paymentRepository.RegisterTransaction(ctx, updatedTransaction)
 	if err != nil {
 		return nil, err

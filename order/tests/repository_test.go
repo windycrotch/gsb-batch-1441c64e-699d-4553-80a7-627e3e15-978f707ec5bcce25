@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"github.com/rasadov/EcommerceAPI/order/internal"
 	"github.com/rasadov/EcommerceAPI/order/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -154,9 +154,10 @@ func TestRepository_UpdateOrderPaymentStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("successful payment status update", func(t *testing.T) {
-		err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "paid")
+		outcome, err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "paid")
 
 		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusUpdated, outcome)
 
 		var savedOrder models.Order
 		err = db.First(&savedOrder, order.ID).Error
@@ -164,17 +165,65 @@ func TestRepository_UpdateOrderPaymentStatus(t *testing.T) {
 		assert.Equal(t, "paid", savedOrder.PaymentStatus)
 	})
 
-	t.Run("update non-existent order", func(t *testing.T) {
-		err := repo.UpdateOrderPaymentStatus(ctx, 99999, "paid")
+	t.Run("replaying the same status is an idempotent noop", func(t *testing.T) {
+		outcome, err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "paid")
 
 		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusNoop, outcome)
+
+		var savedOrder models.Order
+		err = db.First(&savedOrder, order.ID).Error
+		assert.NoError(t, err)
+		assert.Equal(t, "paid", savedOrder.PaymentStatus)
+	})
+
+	t.Run("late status cannot overwrite a terminal order", func(t *testing.T) {
+		outcome, err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "failed")
+
+		assert.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusRejected, outcome)
+
+		var savedOrder models.Order
+		err = db.First(&savedOrder, order.ID).Error
+		assert.NoError(t, err)
+		assert.Equal(t, "paid", savedOrder.PaymentStatus, "terminal status must remain untouched")
+	})
+
+	t.Run("non-terminal status still accepts later transitions", func(t *testing.T) {
+		pendingOrder := createSampleOrder(2)
+		require.NoError(t, repo.PutOrder(ctx, pendingOrder))
+
+		outcome, err := repo.UpdateOrderPaymentStatus(ctx, uint64(pendingOrder.ID), "pending")
+		require.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusUpdated, outcome)
+
+		outcome, err = repo.UpdateOrderPaymentStatus(ctx, uint64(pendingOrder.ID), "Success")
+		require.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusUpdated, outcome)
+
+		// Success is terminal: a later "failed" callback must be rejected.
+		outcome, err = repo.UpdateOrderPaymentStatus(ctx, uint64(pendingOrder.ID), "failed")
+		require.NoError(t, err)
+		assert.Equal(t, internal.PaymentStatusRejected, outcome)
+
+		var savedOrder models.Order
+		err = db.First(&savedOrder, pendingOrder.ID).Error
+		assert.NoError(t, err)
+		assert.Equal(t, "Success", savedOrder.PaymentStatus)
+	})
+
+	t.Run("update non-existent order is reported as missing", func(t *testing.T) {
+		outcome, err := repo.UpdateOrderPaymentStatus(ctx, 99999, "paid")
+
+		assert.ErrorIs(t, err, internal.ErrOrderNotFound)
+		assert.Equal(t, internal.PaymentStatusOrderMissing, outcome)
 	})
 
 	t.Run("context cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "pending")
+		_, err := repo.UpdateOrderPaymentStatus(ctx, uint64(order.ID), "pending")
 		if err != nil {
 			t.Logf("Context cancellation handled: %v", err)
 		}

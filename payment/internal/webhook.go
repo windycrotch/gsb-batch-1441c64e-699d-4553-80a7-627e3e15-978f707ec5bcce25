@@ -23,6 +23,14 @@ func (s *WebhookServer) HandlePaymentWebhook(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// The order client can be nil if it could not be constructed at startup;
+	// the transaction is already persisted and will be reconciled later.
+	if s.orderClient == nil {
+		log.Printf("order client unavailable; skipping status callback orderId=%d status=%s",
+			transaction.OrderId, transaction.Status)
+		return
+	}
+
 	err = s.orderClient.UpdateOrderStatus(ctx, transaction.OrderId, transaction.Status)
 	if err != nil {
 		log.Println(err.Error())

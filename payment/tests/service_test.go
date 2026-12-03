@@ -79,6 +79,14 @@ func (m *MockRepository) UpdateTransaction(ctx context.Context, transaction *mod
 	return args.Error(0)
 }
 
+func (m *MockRepository) GetTransactionByPaymentID(ctx context.Context, paymentId string) (*models.Transaction, error) {
+	args := m.Called(ctx, paymentId)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*models.Transaction), args.Error(1)
+}
+
 func (m *MockRepository) Close() {}
 
 type MockPaymentClient struct {
@@ -303,12 +311,32 @@ func TestPaymentService_HandlePaymentWebhook(t *testing.T) {
 		r := &http.Request{}
 
 		mockClient.On("HandleWebhook", w, r).Return(transaction, nil).Once()
+		mockRepo.On("GetTransactionByPaymentID", ctx, "pay-1").
+			Return((*models.Transaction)(nil), gorm.ErrRecordNotFound).Once()
 		mockRepo.On("RegisterTransaction", ctx, transaction).Return(nil).Once()
 
 		result, err := service.HandlePaymentWebhook(ctx, w, r)
 
 		assert.NoError(t, err)
 		assert.Equal(t, transaction, result)
+		mockClient.AssertExpectations(t)
+		mockRepo.AssertExpectations(t)
+	})
+
+	t.Run("Replayed webhook with identical status is a noop", func(t *testing.T) {
+		incoming := &models.Transaction{PaymentId: "pay-2", Status: models.Success.String()}
+		existing := &models.Transaction{PaymentId: "pay-2", Status: models.Success.String()}
+		w := httptest.NewRecorder()
+		r := &http.Request{}
+
+		mockClient.On("HandleWebhook", w, r).Return(incoming, nil).Once()
+		mockRepo.On("GetTransactionByPaymentID", ctx, "pay-2").Return(existing, nil).Once()
+
+		result, err := service.HandlePaymentWebhook(ctx, w, r)
+
+		assert.NoError(t, err)
+		assert.Equal(t, existing, result)
+		mockRepo.AssertNotCalled(t, "RegisterTransaction", mock.Anything, mock.Anything)
 		mockClient.AssertExpectations(t)
 		mockRepo.AssertExpectations(t)
 	})

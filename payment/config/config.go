@@ -3,13 +3,13 @@ package config
 import "os"
 
 var (
-	DatabaseURL       string
-	DodoAPIKEY        string
-	DodoWebhookSecret string
-	DodoCheckoutURL   string
-	DodoTestMode      bool
-	OrderServiceURL   string
-	KafkaBrokers      string
+	DatabaseURL        string
+	DodoAPIKEY         string
+	DodoWebhookSecret  string
+	DodoCheckoutURL    string
+	DodoTestMode       bool
+	OrderServiceURL    string
+	KafkaBrokers       string
 	ProductEventsTopic string
 )
 

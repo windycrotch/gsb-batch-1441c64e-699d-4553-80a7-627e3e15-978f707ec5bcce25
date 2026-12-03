@@ -7,8 +7,6 @@ import (
 	"github.com/IBM/sarama"
 )
 
-var done = make(chan bool)
-
 type ProducerService interface {
 	GetProducer() sarama.AsyncProducer
 }
@@ -37,6 +35,9 @@ func SendMessageToRecommender(service ProducerService, event any, topic string) 
 	return nil
 }
 
+// CloseProducer flushes and closes the async producer. It does not signal a
+// package-level channel: callers that need to wait for shutdown should rely on
+// producer.Close()'s own synchronous drain guarantee.
 func CloseProducer(service ProducerService) {
 	producer := service.GetProducer()
 	if producer == nil {
@@ -45,7 +46,5 @@ func CloseProducer(service ProducerService) {
 
 	if err := producer.Close(); err != nil {
 		log.Printf("Failed to close producer: %v\n", err)
-	} else {
-		done <- true
 	}
 }
