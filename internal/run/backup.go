@@ -204,7 +204,7 @@ func (e *Engine) archive(ctx context.Context, id int64, st *inventory.Stack, s *
 	slices.Reverse(stopped)
 	e.event(id, "stopping %s to archive the volumes of %s", strings.Join(stopped, ", "), s.Name)
 	p := ProjectOf(st)
-	if _, err := compose.Run(ctx, e.DockerHost, p, append([]string{"stop"}, stopped...)...); err != nil {
+	if _, err := e.runCompose(ctx, p, append([]string{"stop"}, stopped...)...); err != nil {
 		return err
 	}
 	err := e.send(ctx, a, func(w io.Writer) error { return e.tar(ctx, copies, w) })

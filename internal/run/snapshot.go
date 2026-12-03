@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/kolapsis/palier/internal/catalog"
-	"github.com/kolapsis/palier/internal/compose"
 	"github.com/kolapsis/palier/internal/docker"
 	"github.com/kolapsis/palier/internal/inventory"
 )
@@ -66,7 +65,7 @@ func (e *Engine) snapshot(ctx context.Context, id int64, st *inventory.Stack, cp
 	reversed := slices.Clone(ordered)
 	slices.Reverse(reversed)
 	e.event(id, "stopping %s to copy their volumes", strings.Join(reversed, ", "))
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"stop"}, reversed...)...); err != nil {
+	if _, err := e.runCompose(ctx, cp.Project, append([]string{"stop"}, reversed...)...); err != nil {
 		return err
 	}
 	for _, s := range targets {
@@ -116,7 +115,7 @@ func (e *Engine) snapshot(ctx context.Context, id int64, st *inventory.Stack, cp
 		return err
 	}
 	e.event(id, "starting %s", strings.Join(ordered, ", "))
-	_, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"start"}, ordered...)...)
+	_, err := e.runCompose(ctx, cp.Project, append([]string{"start"}, ordered...)...)
 	return err
 }
 
@@ -308,7 +307,7 @@ func (e *Engine) restoreSnapshots(ctx context.Context, id int64, cp *Checkpoint)
 			names = append(names, s.Service)
 		}
 	}
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"stop"}, names...)...); err != nil {
+	if _, err := e.runCompose(ctx, cp.Project, append([]string{"stop"}, names...)...); err != nil {
 		return err
 	}
 	for _, s := range cp.Snapshots {
@@ -323,6 +322,9 @@ func (e *Engine) restoreSnapshots(ctx context.Context, id int64, cp *Checkpoint)
 func (e *Engine) dropSnapshots(ctx context.Context, id int64, cp *Checkpoint) {
 	for _, s := range cp.Snapshots {
 		if err := e.Docker.Delete(ctx, "/volumes/"+s.Volume); err != nil {
+			if docker.IsNotFound(err) {
+				continue
+			}
 			e.event(id, "copy volume %s was not removed: %v", s.Volume, err)
 		}
 	}

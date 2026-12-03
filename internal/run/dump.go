@@ -67,7 +67,7 @@ func (e *Engine) dumpRestore(ctx context.Context, id int64, st *inventory.Stack,
 	slices.Reverse(clients)
 	if len(clients) > 0 {
 		e.event(id, "stopping %s during the export of %s", strings.Join(clients, ", "), svc.Name)
-		if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"stop"}, clients...)...); err != nil {
+		if _, err := e.runCompose(ctx, cp.Project, append([]string{"stop"}, clients...)...); err != nil {
 			return err
 		}
 	}
@@ -99,7 +99,7 @@ func (e *Engine) dumpRestore(ctx context.Context, id int64, st *inventory.Stack,
 		size = fi.Size()
 	}
 	e.event(id, "export of %s done: %d bytes, %s", svc.Name, size, summaryLine(before))
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "stop", svc.Name); err != nil {
+	if _, err := e.runCompose(ctx, cp.Project, "stop", svc.Name); err != nil {
 		return err
 	}
 
@@ -139,7 +139,7 @@ func (e *Engine) dumpRestore(ctx context.Context, id int64, st *inventory.Stack,
 		return err
 	}
 	e.event(id, "%s: %s set to %s:%s on the new volume %s mounted on %s; the old volume is no longer mounted", file, svc.Name, repo, op.ToTag, newVolume, newPath)
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "up", "-d", "--no-deps", svc.Name); err != nil {
+	if _, err := e.runCompose(ctx, cp.Project, "up", "-d", "--no-deps", svc.Name); err != nil {
 		return err
 	}
 	if err := e.waitReady(ctx, cp.Project, m); err != nil {
@@ -167,7 +167,7 @@ func (e *Engine) dumpRestore(ctx context.Context, id int64, st *inventory.Stack,
 	if len(clients) > 0 {
 		slices.Reverse(clients)
 		e.event(id, "starting %s", strings.Join(clients, ", "))
-		if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"up", "-d", "--no-deps"}, clients...)...); err != nil {
+		if _, err := e.runCompose(ctx, cp.Project, append([]string{"up", "-d", "--no-deps"}, clients...)...); err != nil {
 			return err
 		}
 	}

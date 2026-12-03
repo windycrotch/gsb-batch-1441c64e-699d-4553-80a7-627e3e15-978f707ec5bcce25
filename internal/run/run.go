@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -54,6 +55,24 @@ type Engine struct {
 	Rclone     []string
 	Finished   func(stack string, id int64, status, cause string)
 	BackedUp   func(stack string, id int64, a Archive)
+
+	// Compose runs docker compose for this engine. It defaults to compose.Run;
+	// tests and embedders may replace it with a scripted fake.
+	Compose func(ctx context.Context, p compose.Project, args ...string) (string, error)
+
+	// Recovery coordination: a whole Recover pass is serialized, each interrupted
+	// run is claimed once, and the stacks it touches stay excluded from Begin
+	// until the pass (sweep included) is over.
+	gateMu  sync.Mutex
+	recGate *recoveryGate
+}
+
+// runCompose executes docker compose through the optional test seam.
+func (e *Engine) runCompose(ctx context.Context, p compose.Project, args ...string) (string, error) {
+	if e.Compose != nil {
+		return e.Compose(ctx, p, args...)
+	}
+	return compose.Run(ctx, e.DockerHost, p, args...)
 }
 
 // Checkpoint is the state of a stack before its first modification, then after each verified step.
@@ -82,6 +101,13 @@ var ErrBusy = errors.New("a run is already in progress on this stack")
 
 // Begin records a new run of p on stack.
 func (e *Engine) Begin(ctx context.Context, stack string, p *plan.Plan, author string, dryRun bool) (int64, error) {
+	// A recovery pass still finalizing interrupted runs on this stack holds the
+	// exclusion in-process; the running row below keeps the same guarantee at
+	// the database level (the interrupted row stays running until its outcome
+	// is recorded, so the mutex window never opens before recovery is done).
+	if e.recoveryActive(stack) {
+		return 0, ErrBusy
+	}
 	body, err := json.Marshal(p)
 	if err != nil {
 		return 0, err
@@ -158,7 +184,7 @@ func (e *Engine) Execute(ctx context.Context, id int64, st *inventory.Stack, p *
 			continue
 		}
 		e.event(id, "backup hook of %s: %s", s.Name, s.BackupHook)
-		if _, err := compose.Run(ctx, e.DockerHost, ProjectOf(st), "exec", "-T", s.Name, "sh", "-c", s.BackupHook); err != nil {
+		if _, err := e.runCompose(ctx, ProjectOf(st), "exec", "-T", s.Name, "sh", "-c", s.BackupHook); err != nil {
 			e.finish(id, Abandoned, fmt.Errorf("the backup hook of %s failed, nothing is applied: %w", s.Name, err))
 			return
 		}
@@ -400,7 +426,7 @@ func (e *Engine) step(ctx context.Context, id int64, st *inventory.Stack, cp *Ch
 	slices.Reverse(stopped)
 	for _, name := range stopped {
 		e.event(id, "stopping %s", name)
-		if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "stop", name); err != nil {
+		if _, err := e.runCompose(ctx, cp.Project, "stop", name); err != nil {
 			return err
 		}
 	}
@@ -412,7 +438,7 @@ func (e *Engine) step(ctx context.Context, id int64, st *inventory.Stack, cp *Ch
 	if len(stopped) > 0 {
 		slices.Reverse(stopped)
 		e.event(id, "starting %s", strings.Join(stopped, ", "))
-		if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"up", "-d", "--no-deps"}, stopped...)...); err != nil {
+		if _, err := e.runCompose(ctx, cp.Project, append([]string{"up", "-d", "--no-deps"}, stopped...)...); err != nil {
 			return err
 		}
 	}
@@ -476,7 +502,7 @@ func (e *Engine) runCheck(ctx context.Context, id int64, st *inventory.Stack, cp
 	if card == nil || card.Checks[op.CheckRef] == nil {
 		return fmt.Errorf("no command %s in the card of %s", op.CheckRef, op.Service)
 	}
-	out, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"exec", "-T", op.Service}, card.Checks[op.CheckRef]...)...)
+	out, err := e.runCompose(ctx, cp.Project, append([]string{"exec", "-T", op.Service}, card.Checks[op.CheckRef]...)...)
 	if out = strings.TrimSpace(out); err == nil && out != "" {
 		e.event(id, "%s on %s: %s", op.CheckRef, op.Service, out)
 	}
@@ -522,17 +548,17 @@ func (e *Engine) operation(ctx context.Context, id int64, st *inventory.Stack, c
 			return nil
 		}
 		e.event(id, "pull %s: the tag %s is not a version, the registry may give it another image", op.Service, op.Tag)
-		_, err := compose.Run(ctx, e.DockerHost, cp.Project, "pull", op.Service)
+		_, err := e.runCompose(ctx, cp.Project, "pull", op.Service)
 		return err
 	case "compose_edit":
 		return e.composeEdit(ctx, id, cp, op)
 	case "recreate":
 		e.event(id, "recreate %s", strings.Join(services, ", "))
-		_, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"up", "-d", "--no-deps"}, services...)...)
+		_, err := e.runCompose(ctx, cp.Project, append([]string{"up", "-d", "--no-deps"}, services...)...)
 		return err
 	case "stop", "start":
 		e.event(id, "%s %s", op.Op, strings.Join(services, ", "))
-		_, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{op.Op}, services...)...)
+		_, err := e.runCompose(ctx, cp.Project, append([]string{op.Op}, services...)...)
 		return err
 	case "wait_stable":
 		return e.verify(ctx, id, cp.Project.Name, services, time.Duration(op.Seconds)*time.Second)
@@ -626,7 +652,7 @@ func (e *Engine) composeEdit(ctx context.Context, id int64, cp *Checkpoint, op p
 	for _, ed := range op.Edits {
 		if ed.Action == "remove_service" {
 			e.event(id, "stopping and removing the container of %s", op.Service)
-			if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "rm", "-s", "-f", op.Service); err != nil {
+			if _, err := e.runCompose(ctx, cp.Project, "rm", "-s", "-f", op.Service); err != nil {
 				return err
 			}
 		}
@@ -835,11 +861,15 @@ func (e *Engine) restore(ctx context.Context, id int64, cp *Checkpoint) error {
 		}
 	}
 	e.event(id, "original images retagged, recreating the stack")
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "up", "-d", "--pull", "missing"); err != nil {
+	if _, err := e.runCompose(ctx, cp.Project, "up", "-d", "--pull", "missing"); err != nil {
 		return err
 	}
 	for _, v := range cp.CreatedVolumes {
 		if err := e.Docker.Delete(ctx, "/volumes/"+url.PathEscape(v)); err != nil {
+			if docker.IsNotFound(err) {
+				slog.Info("volume created during the run was already removed", "run", id, "volume", v)
+				continue
+			}
 			e.event(id, "volume %s created during the run was not removed: %v", v, err)
 		} else {
 			e.event(id, "volume %s created during the run removed", v)
@@ -848,54 +878,21 @@ func (e *Engine) restore(ctx context.Context, id int64, cp *Checkpoint) error {
 	return nil
 }
 
-// Recover finishes the runs a stopped Palier left running: rolled back when they had modified the stack, abandoned otherwise.
-func (e *Engine) Recover(ctx context.Context) error {
-	rows, err := e.DB.QueryContext(ctx, `SELECT id, modified, checkpoint FROM runs WHERE status = ?`, Running)
-	if err != nil {
-		return err
-	}
-	type pending struct {
-		id       int64
-		modified bool
-		cp       string
-	}
-	var list []pending
-	for rows.Next() {
-		var p pending
-		if err := rows.Scan(&p.id, &p.modified, &p.cp); err != nil {
-			rows.Close()
-			return err
-		}
-		list = append(list, p)
-	}
-	rows.Close()
-	defer e.sweep(ctx)
-	for _, p := range list {
-		cause := errors.New("Palier stopped during the run")
-		if !p.modified {
-			e.event(p.id, "recovery at startup: no changes made")
-			e.finish(p.id, Abandoned, cause)
-			continue
-		}
-		var cp Checkpoint
-		if err := json.Unmarshal([]byte(p.cp), &cp); err != nil {
-			e.finish(p.id, Failed, fmt.Errorf("%v; unreadable checkpoint: %w", cause, err))
-			continue
-		}
-		e.event(p.id, "recovery at startup: the stack had been modified")
-		e.rollback(ctx, p.id, &cp, cause)
-	}
-	return nil
-}
-
 // sweep removes what a stopped Palier left behind: its throwaway containers, and the volume copies of runs that ended
 // without needing them. The copies of a failed run stay: its rollback did not pass.
 func (e *Engine) sweep(ctx context.Context) {
+	if e.Docker == nil || e.DB == nil {
+		return
+	}
 	var helpers []docker.Container
 	if e.Docker.Get(ctx, "/containers/json?all=1&filters="+url.QueryEscape(`{"label":["palier.helper"]}`), &helpers) == nil {
 		for _, c := range helpers {
-			if e.Docker.Delete(ctx, "/containers/"+c.ID+"?force=1") == nil {
-				slog.Info("throwaway container left by a stopped Palier removed", "container", c.ID[:12])
+			if err := e.Docker.Delete(ctx, "/containers/"+c.ID+"?force=1"); err == nil {
+				id := c.ID
+				if len(id) > 12 {
+					id = id[:12]
+				}
+				slog.Info("throwaway container left by a stopped Palier removed", "container", id)
 			}
 		}
 	}
@@ -910,13 +907,28 @@ func (e *Engine) sweep(ctx context.Context) {
 	}
 	for _, v := range copies.Volumes {
 		var status string
-		if e.DB.QueryRowContext(ctx, `SELECT status FROM runs WHERE id = ?`, v.Labels["palier.run"]).Scan(&status) == nil && (status == Failed || status == Running) {
+		err := e.DB.QueryRowContext(ctx, `SELECT status FROM runs WHERE id = ?`, v.Labels["palier.run"]).Scan(&status)
+		// Copies of runs still running (recovery has not finalized them) or failed
+		// (the rollback did not pass) are the scene to keep. Every other owner is an
+		// ended run whose copies are safe to remove; an unknown owner is a stale
+		// copy left by a database that no longer knows the run.
+		if err == nil && volumeCopyKept(status) {
 			continue
 		}
-		if e.Docker.Delete(ctx, "/volumes/"+url.PathEscape(v.Name)) == nil {
-			slog.Info("volume copy left by a stopped Palier removed", "volume", v.Name)
+		if err := e.Docker.Delete(ctx, "/volumes/"+url.PathEscape(v.Name)); err != nil {
+			if !docker.IsNotFound(err) {
+				slog.Error("volume copy left by a stopped Palier was not removed", "volume", v.Name, "err", err)
+			}
+			continue
 		}
+		slog.Info("volume copy left by a stopped Palier removed", "volume", v.Name)
 	}
+}
+
+// volumeCopyKept reports whether the volume copy labeled with a run id must be
+// retained because its run is still in progress or its rollback failed.
+func volumeCopyKept(status string) bool {
+	return status == Running || status == Failed
 }
 
 func (e *Engine) dryRun(ctx context.Context, id int64, st *inventory.Stack, p *plan.Plan) {

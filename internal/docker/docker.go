@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,12 @@ func (c *Client) Post(ctx context.Context, path string, body, out any) error {
 // Delete sends DELETE path.
 func (c *Client) Delete(ctx context.Context, path string) error {
 	return c.send(ctx, http.MethodDelete, path, nil, nil)
+}
+
+// IsNotFound reports whether err is a Docker engine 404 response, such as a
+// volume or container that a previous recovery already removed.
+func IsNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), " 404 ")
 }
 
 func (c *Client) do(ctx context.Context, method, path string, out any) error {
