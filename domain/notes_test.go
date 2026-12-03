@@ -1,9 +1,11 @@
 package domain
 
 import (
-	"github.com/google/uuid"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestNoteToString(t *testing.T) {
@@ -22,15 +24,15 @@ func TestNoteToString(t *testing.T) {
 		t.Error("ToString() returned empty string")
 	}
 
-	if !contains(result, "testuser") {
+	if !strings.Contains(result, "testuser") {
 		t.Errorf("ToString() should contain creator, got: %s", result)
 	}
 
-	if !contains(result, "Test message") {
+	if !strings.Contains(result, "Test message") {
 		t.Errorf("ToString() should contain message, got: %s", result)
 	}
 
-	if !contains(result, id.String()) {
+	if !strings.Contains(result, id.String()) {
 		t.Errorf("ToString() should contain ID, got: %s", result)
 	}
 }

@@ -3610,7 +3610,10 @@ func setupTestDBWithUploadTokens(t *testing.T) *DB {
 		account_id TEXT NOT NULL,
 		token_type TEXT NOT NULL,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-		expires_at TIMESTAMP NOT NULL
+		expires_at TIMESTAMP NOT NULL,
+		status TEXT NOT NULL DEFAULT 'active',
+		claimed_at TIMESTAMP,
+		claim_nonce TEXT
 	)`)
 	if err != nil {
 		t.Fatalf("Failed to create upload_tokens table: %v", err)

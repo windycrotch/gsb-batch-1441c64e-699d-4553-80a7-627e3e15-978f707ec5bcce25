@@ -219,13 +219,20 @@ const (
 		CREATE INDEX IF NOT EXISTS idx_info_boxes_enabled ON info_boxes(enabled);
 	`
 
-	// Upload tokens table for one-time upload links (avatar, etc.)
+	// Upload tokens table for one-time upload links (avatar, etc.).
+	// status/claimed_at/claim_nonce implement atomic token occupation: a
+	// submission flips an active token to processing with a unique claim
+	// nonce; failure releases it back to active, success deletes the row
+	// (see ClaimUploadToken/ReleaseUploadToken/CompleteAvatarUpload).
 	sqlCreateUploadTokensTable = `CREATE TABLE IF NOT EXISTS upload_tokens (
 		token TEXT NOT NULL PRIMARY KEY,
 		account_id TEXT NOT NULL,
 		token_type TEXT NOT NULL,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		expires_at TIMESTAMP NOT NULL,
+		status TEXT NOT NULL DEFAULT 'active',
+		claimed_at TIMESTAMP,
+		claim_nonce TEXT,
 		FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
 	)`
 
@@ -530,6 +537,12 @@ func (db *DB) extendExistingTables(tx *sql.Tx) {
 	tx.Exec("ALTER TABLE boosts ADD COLUMN remote_account_id TEXT")
 	tx.Exec("CREATE INDEX IF NOT EXISTS idx_boosts_remote_account_id ON boosts(remote_account_id)")
 	tx.Exec("CREATE INDEX IF NOT EXISTS idx_boosts_remote_created ON boosts(remote_account_id, created_at DESC)")
+
+	// Token occupation state for atomic one-time upload consumption.
+	// Existing rows default to 'active' so previously generated links keep working.
+	tx.Exec("ALTER TABLE upload_tokens ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+	tx.Exec("ALTER TABLE upload_tokens ADD COLUMN claimed_at TIMESTAMP")
+	tx.Exec("ALTER TABLE upload_tokens ADD COLUMN claim_nonce TEXT")
 
 	slog.Info("Extended existing tables with new columns")
 }

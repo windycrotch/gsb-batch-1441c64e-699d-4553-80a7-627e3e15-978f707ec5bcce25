@@ -127,6 +127,10 @@ func (a *App) Initialize() error {
 	database := db.GetDB()
 	database.RunStartupMigrations()
 
+	// Remove avatar files no account references (interrupted writes, crashes,
+	// leftovers from older versions) before serving uploads and avatar reads.
+	web.CleanupOrphanedAvatars()
+
 	// Remove expired relay posts and log activities before serving, then make
 	// sure the freed space can be returned to the file system.
 	policy := a.retentionPolicy()
