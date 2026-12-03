@@ -96,6 +96,9 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	// 管理器必须先于管理接口和接纳循环创建：HTTP 快照与 TCP 连接共用同一实例，
+	// 才能保证运维读到的在线数和剩余名额与真实占用一致。
+	mgr := session.NewManager(cfg.MaxSessions)
 	if cfg.DebugBind != "" {
 		host, _, err := net.SplitHostPort(cfg.DebugBind)
 		if err != nil || !net.ParseIP(host).IsLoopback() {
@@ -109,7 +112,7 @@ func main() {
 		if _, _, err := net.SplitHostPort(cfg.AdminBind); err != nil || len(cfg.AdminToken) < 32 {
 			log.Fatal("HS_GAME_ADMIN_BIND 必须是 host:port，且 HS_GAME_ADMIN_TOKEN 至少32字节")
 		}
-		admin := &http.Server{Addr: cfg.AdminBind, Handler: game.AdminHandler(svc, cfg.AdminToken), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+		admin := &http.Server{Addr: cfg.AdminBind, Handler: game.AdminHandlerWithManager(svc, cfg.AdminToken, mgr), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
 		go func() { log.Fatal(admin.ListenAndServe()) }()
 		log.Printf("本机管理接口监听 %s", cfg.AdminBind)
 	}
@@ -119,7 +122,6 @@ func main() {
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 	defer stopMaintenance()
 	svc.StartPeriodicMaintenance(maintenanceCtx)
-	mgr := session.NewManager(cfg.MaxSessions)
 	log.Printf("游戏服务监听 %s，会话上限 %d，加密=%v", cfg.GameBind, cfg.MaxSessions, rsaKey != nil)
 	for {
 		conn, err := ln.Accept()

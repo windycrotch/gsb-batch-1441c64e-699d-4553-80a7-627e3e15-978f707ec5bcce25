@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+
+	"hs-server/internal/session"
 )
 
 // RuneAdminAudit 与发放结果同事务保存；操作员为共用令牌下填写的审计标签。
@@ -19,11 +21,37 @@ type RuneAdminAudit struct {
 }
 
 // AdminHandler 为独立 HTTP 管理接口，不调用客户端 RPC、不创建登录会话。
+// 未接入真实网关会话管理器时，会话名额快照端点返回 503；
+// 游戏网关应改用 AdminHandlerWithManager 接入 TCP 会话管理器。
 func AdminHandler(service *Service, token string) http.Handler {
+	return AdminHandlerWithManager(service, token, nil)
+}
+
+// AdminHandlerWithManager 在管理接口上挂载网关会话名额快照，
+// manager 必须与 TCP 接纳循环使用同一个 *session.Manager，快照才反映真实占用。
+func AdminHandlerWithManager(service *Service, token string, manager *session.Manager) http.Handler {
 	mux := http.NewServeMux()
 	registerMailAdmin(mux, service)
 	registerPlayerAdmin(mux, service)
 	registerOpsAdmin(mux, service)
+	mux.HandleFunc("GET /admin/session-quota", func(w http.ResponseWriter, r *http.Request) {
+		if manager == nil {
+			http.Error(w, "网关会话管理器未接入", http.StatusServiceUnavailable)
+			return
+		}
+		snapshot := manager.Snapshot()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			// 在线数、上限、剩余名额与累计计数取自同一把锁的快照，
+			// 恒有 在线+剩余=上限，剩余不会为负、在线不会超过上限。
+			"online":         snapshot.Online,
+			"max":            snapshot.Max,
+			"remaining":      snapshot.Remaining,
+			"accepted_total": snapshot.Accepted,
+			"released_total": snapshot.Released,
+			"说明":             "来自网关 TCP 会话管理器；连接接纳即占用，连接因任何原因结束即归还，重复归还只计一次。",
+		})
+	})
 	mux.HandleFunc("POST /admin/runes/grant", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			AvatarOID string   `json:"avatar_oid"`
