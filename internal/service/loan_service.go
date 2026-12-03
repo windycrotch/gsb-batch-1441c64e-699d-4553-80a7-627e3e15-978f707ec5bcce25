@@ -138,7 +138,21 @@ type LoanListParams struct {
 func (s *LoanService) List(ctx context.Context, p LoanListParams) (Page[models.Loan], error) {
 	limit, offset, page, pageSize := normalizePage(p.Page, p.PageSize)
 	filter := repository.LoanFilter{BookID: p.BookID, BorrowerID: p.BorrowerID, Status: p.Status}
-	loans, total, err := s.store.Loans.List(ctx, filter, limit, offset)
+
+	// Run the COUNT and the page SELECT inside one transaction so both
+	// reads observe the same database snapshot. Without this, a borrow or
+	// return that commits between the two queries could make totalItems
+	// describe a different point in time than the rows actually returned
+	// (a count/list mismatch). The transaction makes that interleaving
+	// impossible — a concurrent writer can only commit before or after the
+	// whole read, never in the middle of it.
+	var loans []models.Loan
+	var total int
+	err := s.store.WithinTx(ctx, func(tx *repository.Store) error {
+		var listErr error
+		loans, total, listErr = tx.Loans.List(ctx, filter, limit, offset)
+		return listErr
+	})
 	if err != nil {
 		return Page[models.Loan]{}, apperror.Internal(err)
 	}
