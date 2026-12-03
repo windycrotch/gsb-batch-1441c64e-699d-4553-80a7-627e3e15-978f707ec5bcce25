@@ -80,6 +80,30 @@ var (
 			Help: "Total brute force lockouts triggered",
 		},
 	)
+
+	// Rate limit backend state: 1 while the shared (Redis) limiter is
+	// authoritative, 0 while the in-process fallback is serving. A
+	// transition counter makes degradation and recovery visible in a
+	// scrape rather than only in a log line.
+	RateLimitBackendHealthy = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "keygate_rate_limit_backend_healthy",
+			Help: "1 when the shared rate limit backend is authoritative, 0 while the in-process fallback serves",
+		},
+	)
+	RateLimitBackendTransitions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "keygate_rate_limit_backend_transitions_total",
+			Help: "Transitions of the shared rate limit backend",
+		},
+		[]string{"to"}, // "degraded", "healthy"
+	)
+	RateLimitFallbackRequests = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "keygate_rate_limit_fallback_requests_total",
+			Help: "Requests decided by the in-process fallback limiter",
+		},
+	)
 )
 
 // PrometheusMetrics is a Gin middleware that records HTTP metrics.

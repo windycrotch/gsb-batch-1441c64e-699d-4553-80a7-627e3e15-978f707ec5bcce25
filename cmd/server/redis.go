@@ -56,11 +56,13 @@ func (a rlAdapter) Eval(ctx context.Context, script string, keys []string, args 
 // same protocol and client) when REDIS_URL is set, wires it as the
 // shared, resilient rate-limit backend, and returns the client so the
 // caller can close it on shutdown. namespace isolates this install's keys
-// in a shared DB. Anything that goes wrong — no URL, a bad URL, an
-// unreachable server — falls back to the in-memory limiter rather than
+// in a shared DB, and replicas is how many instances run against it (so
+// the degraded fallback divides the remaining budget rather than each
+// granting the full limit). Anything that goes wrong — no URL, a bad URL,
+// an unreachable server — falls back to the in-memory limiter rather than
 // failing startup: rate limiting is best-effort, and a single-node install
 // with no Redis is a supported mode.
-func setupRedis(url, namespace string, logger *slog.Logger) *redis.Client {
+func setupRedis(url, namespace string, replicas int, logger *slog.Logger) *redis.Client {
 	if url == "" {
 		logger.Info("rate limiting: in-memory backend (set REDIS_URL for a shared Redis-compatible backend)")
 		return nil
@@ -103,6 +105,9 @@ func setupRedis(url, namespace string, logger *slog.Logger) *redis.Client {
 	} else {
 		logger.Info("rate limiting: Redis-compatible backend enabled", "namespace", namespace)
 	}
-	middleware.SetRateLimitBackend(middleware.NewResilientRedisBackend(rlAdapter{client}, namespace+"rl:"))
+	middleware.SetRateLimitBackend(middleware.NewResilientRedisBackendWithConfig(
+		rlAdapter{client}, namespace+"rl:",
+		middleware.ResilientConfig{Replicas: replicas},
+		logger))
 	return client
 }

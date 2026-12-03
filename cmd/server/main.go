@@ -36,7 +36,6 @@ import (
 	"github.com/tabloy/keygate/internal/service"
 	"github.com/tabloy/keygate/internal/storage"
 	"github.com/tabloy/keygate/internal/store"
-	"github.com/tabloy/keygate/internal/version"
 	"github.com/tabloy/keygate/pkg/response"
 )
 
@@ -256,7 +255,7 @@ func main() {
 	// Optional Redis/Valkey backend for rate limiting shared across
 	// instances. Falls back to in-memory when REDIS_URL is unset or
 	// unreachable.
-	if redisClient := setupRedis(cfg.RedisURL, redisNamespace(cfg.BaseURL), logger); redisClient != nil {
+	if redisClient := setupRedis(cfg.RedisURL, redisNamespace(cfg.BaseURL), cfg.RateLimitReplicas, logger); redisClient != nil {
 		defer func() { _ = redisClient.Close() }()
 	}
 
@@ -685,27 +684,7 @@ func main() {
 
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	r.GET("/health", func(c *gin.Context) {
-		status := "ok"
-		checks := gin.H{}
-
-		// DB check
-		if err := db.DB.PingContext(c.Request.Context()); err != nil {
-			// The cause goes to the log, not to a public endpoint: a
-			// driver error can carry host names and user names.
-			status = "degraded"
-			checks["database"] = "error"
-			logger.Error("health check: database unreachable", "error", err)
-		} else {
-			checks["database"] = "ok"
-		}
-
-		code := http.StatusOK
-		if status != "ok" {
-			code = http.StatusServiceUnavailable
-		}
-		c.JSON(code, gin.H{"status": status, "checks": checks, "version": version.Version})
-	})
+	r.GET("/health", healthHandler(db.DB, sharedRateLimiter{}, logger))
 
 	// API documentation (public, read-only)
 	docsPage := func(c *gin.Context) {
@@ -1322,16 +1301,83 @@ func main() {
 	<-quit
 	logger.Info("shutting down")
 
-	cancel() // cancel background context — stops all goroutines
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer shutdownCancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("server forced shutdown", "error", err)
-		os.Exit(1)
+	// gracefulShutdown stops accepting new requests, drains in-flight
+	// ones, stops the rate-limit sweeper, and ends the process if a
+	// second signal arrives or the deadline passes. It returns
+	// shutdownClean when the drain finished in time, in which case main
+	// returns normally and its deferred closes (database, Redis client)
+	// run. A forced exit skips those on purpose: a stuck drain must not
+	// also block on cleanup.
+	if code := gracefulShutdown(srv, quit, cancel, middleware.StopRateLimitBackend, shutdownTimeout, logger); code != shutdownClean {
+		os.Exit(code)
 	}
-	logger.Info("server exited gracefully")
+}
+
+// Shutdown outcomes returned by gracefulShutdown.
+const (
+	shutdownClean  = 0
+	shutdownForced = 1
+)
+
+// shutdownTimeout is how long a graceful shutdown waits for in-flight
+// requests before forcing the process to exit.
+const shutdownTimeout = 15 * time.Second
+
+// gracefulShutdown performs the orderly stop and reports how it ended.
+// The order matters: cancel the background context first so the loops
+// that take it stop making new work, stop the rate-limit sweeper so its
+// goroutine is gone before the process is, then drain the HTTP server —
+// which closes its listener at once (new requests are refused) and
+// waits for in-flight handlers up to the deadline.
+//
+// Three things can end the drain: it finishes (clean), a second
+// termination signal arrives (the operator wants it gone now), or the
+// deadline passes (a handler is stuck). The latter two force the exit;
+// neither may leave the process hanging.
+func gracefulShutdown(srv *http.Server, quit <-chan os.Signal, cancel context.CancelFunc, stopRateLimit func(), timeout time.Duration, logger *slog.Logger) int {
+	// A second signal ends the process even if a handler is wedged. The
+	// buffered channel makes a repeat signal during the first one's
+	// handling still visible here rather than silently dropped.
+	second := make(chan struct{})
+	go func() {
+		if sig, ok := <-quit; ok {
+			logger.Warn("second termination signal; exiting immediately", "signal", sig.String())
+			close(second)
+		}
+	}()
+
+	cancel()        // stop the background loops taking this context
+	stopRateLimit() // stop the in-process limiter's sweeper goroutine
+
+	drained := make(chan error, 1)
+	go func() {
+		ctx, cancelCtx := context.WithTimeout(context.Background(), timeout)
+		defer cancelCtx()
+		drained <- srv.Shutdown(ctx)
+	}()
+
+	// The timer is a backstop for a Shutdown that ignores its context:
+	// the process must end when the deadline passes no matter what.
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	for {
+		select {
+		case err := <-drained:
+			if err != nil {
+				logger.Error("server forced shutdown", "error", err)
+				return shutdownForced
+			}
+			logger.Info("server exited gracefully")
+			return shutdownClean
+		case <-second:
+			logger.Warn("graceful shutdown interrupted by repeat signal")
+			return shutdownForced
+		case <-deadline.C:
+			logger.Error("graceful shutdown timed out; forcing exit", "timeout", timeout)
+			return shutdownForced
+		}
+	}
 }
 
 var htmlTagPattern = regexp.MustCompile(`(?i)<[/!]?[a-z][^<>]*>|<!--[\s\S]*?-->`)

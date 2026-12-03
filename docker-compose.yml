@@ -29,6 +29,11 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       REDIS_URL: ${REDIS_URL:-}
+      # How many instances share this Redis (the rolling-deploy replica
+      # count). While Redis is down each instance limits to
+      # 1/RATE_LIMIT_REPLICAS of a window's remaining budget, so the
+      # fleet's combined grants stay within the configured limit.
+      RATE_LIMIT_REPLICAS: ${RATE_LIMIT_REPLICAS:-1}
     depends_on:
       postgres:
         condition: service_healthy

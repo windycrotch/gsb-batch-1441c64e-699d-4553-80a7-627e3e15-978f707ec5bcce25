@@ -146,6 +146,20 @@ info:
     seconds: 60 for the per minute buckets, 3600 for the hourly
     code-sending bucket.
 
+    The counters live in process memory on a single instance. When
+    `REDIS_URL` is set they are kept in Redis so replicas share one
+    budget per bucket and window. If Redis becomes unreachable the
+    limiter degrades to process-local counting and keeps limiting; a
+    window's grants made while degraded are carried into the shared
+    bucket once Redis returns, so the window is neither restarted (a
+    fresh allowance) nor counted twice (honest callers pushed to 429).
+    Set `RATE_LIMIT_REPLICAS` to the number of instances serving during
+    an outage so the degraded instances divide a window's remaining
+    budget rather than each granting the full limit. The shared
+    limiter's state (`healthy` or `degraded`) is reported as a
+    non-fatal `rate_limit` check in `GET /health` and exported as the
+    `keygate_rate_limit_backend_healthy` gauge.
+
     Failed `/license/activate`, `/license/verify`,
     `/license/deactivate` and `/license/floating/checkout` calls (an
     unknown key, and for verify and floating checkout any license
@@ -192,8 +206,11 @@ info:
     between releases.
 
     Outside `/api/v1`, `GET /health` (status, database check as `ok` or
-    `error` with the cause only in the server log, version)
-    and `GET /metrics` (Prometheus) answer without authentication;
+    `error` with the cause only in the server log, a `rate_limit`
+    check as `healthy` or `degraded`, and version) answers without
+    authentication: a database it cannot reach is `503`, while a
+    degraded shared limiter is reported but does not fail the check.
+    `GET /metrics` (Prometheus) answers without authentication;
     restrict them at your reverse proxy if they should not be public.
     `POST /api/v1/webhook/stripe` receives Stripe's events and is not for
     integrators. `/api/v1/setup/*` serves the first-run setup wizard.

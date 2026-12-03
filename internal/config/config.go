@@ -65,6 +65,15 @@ type Config struct {
 	// sign-ups are open.
 	RateLimitOTPSend int
 
+	// RateLimitReplicas is how many instances run against the shared
+	// Redis backend during a rolling deploy. While Redis is unavailable
+	// each instance falls back to in-process counting and grants at most
+	// 1/RateLimitReplicas of a window's remaining budget, so the fleet's
+	// combined grants stay at or below the configured limit instead of
+	// multiplying it by the instance count. 1 (the default) matches a
+	// single-instance deployment or a deliberate per-instance fallback.
+	RateLimitReplicas int
+
 	// Brute-force protection — caps repeated bad license keys per IP.
 	// Failures are counted on activate, verify, deactivate and floating
 	// checkout (not on the polling endpoints); a lockout turns the IP
@@ -149,6 +158,7 @@ func Load() (*Config, error) {
 	cfg.RateLimitAdmin = envIntOr("RATE_LIMIT_ADMIN", 120)
 	cfg.RateLimitAuth = envIntOr("RATE_LIMIT_AUTH", 60)
 	cfg.RateLimitOTPSend = envIntOr("RATE_LIMIT_OTP_SEND", 30)
+	cfg.RateLimitReplicas = envIntOr("RATE_LIMIT_REPLICAS", 1)
 	cfg.BFMaxFails = envIntOr("BF_MAX_FAILS", 5)
 	cfg.BFLockoutSeconds = envIntOr("BF_LOCKOUT_SECONDS", 30)
 	cfg.TrustedProxies = os.Getenv("TRUSTED_PROXIES")
