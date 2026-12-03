@@ -10,11 +10,18 @@ import (
 	"github.com/pion/webrtc/v3"
 )
 
-func StreamConn(c *websocket.Conn, p *Peers) {
+// StreamConn runs a viewer-side meeting connection (watching a shared room as
+// a stream) against the room it was acquired for. It counts as a live
+// connection for the room lifecycle.
+func StreamConn(c *websocket.Conn, room *Room) {
 	var config webrtc.Configuration
 	if os.Getenv("ENVIRONMENT") == "PRODUCTION" {
 		config = turnConfig
 	}
+	// Release must be registered before anything that can fail, otherwise a
+	// failed setup leaves the room's reference count stuck above zero.
+	defer ReleaseRoom(room)
+
 	peerConnection, err := webrtc.NewPeerConnection(config)
 	if err != nil {
 		log.Print(err)
@@ -38,11 +45,11 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
-
-	log.Println(p.Connections)
+	if !room.Peers.AddConnection(newPeer) {
+		log.Printf("room %s was reclaimed; refusing a late stream connection", room.uuid)
+		return
+	}
+	defer room.signalPeers()
 
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
@@ -70,11 +77,11 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 				log.Print(err)
 			}
 		case webrtc.PeerConnectionStateClosed:
-			p.SignalPeerConnections()
+			room.signalPeers()
 		}
 	})
 
-	p.SignalPeerConnections()
+	room.signalPeers()
 	message := &websocketMessage{}
 	for {
 		_, raw, err := c.ReadMessage()

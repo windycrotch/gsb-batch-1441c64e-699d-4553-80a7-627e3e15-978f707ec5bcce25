@@ -10,11 +10,18 @@ import (
 	"github.com/pion/webrtc/v3"
 )
 
-func RoomConn(c *websocket.Conn, p *Peers) {
+// RoomConn runs a meeting connection against the room it was acquired for.
+// Every webRTC connection counts as one live connection for the room's
+// lifecycle: it must call ReleaseRoom when it ends.
+func RoomConn(c *websocket.Conn, room *Room) {
 	var config webrtc.Configuration
 	if os.Getenv("ENVIRONMENT") == "PRODUCTION" {
 		config = turnConfig
 	}
+	// Release must be registered before anything that can fail, otherwise a
+	// failed setup leaves the room's reference count stuck above zero.
+	defer ReleaseRoom(room)
+
 	peerConnection, err := webrtc.NewPeerConnection(config)
 	if err != nil {
 		log.Print(err)
@@ -38,12 +45,14 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	// Add our new PeerConnection to global list
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
-
-	log.Println(p.Connections)
+	// Adopt the connection only while the room is alive. When the room was
+	// reclaimed in the meantime the socket is closed instead of joining a
+	// room that no longer exists.
+	if !room.Peers.AddConnection(newPeer) {
+		log.Printf("room %s was reclaimed; refusing a late meeting connection", room.uuid)
+		return
+	}
+	defer room.signalPeers()
 
 	// Trickle ICE. Emit server candidate to client
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
@@ -73,17 +82,17 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 				log.Print(err)
 			}
 		case webrtc.PeerConnectionStateClosed:
-			p.SignalPeerConnections()
+			room.signalPeers()
 		}
 	})
 
 	peerConnection.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		// Create a track to fan out our incoming video to all peers
-		trackLocal := p.AddTrack(t)
+		trackLocal := room.Peers.AddTrack(t)
 		if trackLocal == nil {
 			return
 		}
-		defer p.RemoveTrack(trackLocal)
+		defer room.Peers.RemoveTrack(trackLocal)
 
 		buf := make([]byte, 1500)
 		for {
@@ -98,7 +107,7 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 		}
 	})
 
-	p.SignalPeerConnections()
+	room.signalPeers()
 	message := &websocketMessage{}
 	for {
 		_, raw, err := c.ReadMessage()
@@ -135,4 +144,13 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 			}
 		}
 	}
+}
+
+// signalPeers is a no-op once the room has been reclaimed, so a detached old
+// connection can never drive work on the removed room.
+func (r *Room) signalPeers() {
+	if r.IsClosed() {
+		return
+	}
+	r.Peers.SignalPeerConnections()
 }

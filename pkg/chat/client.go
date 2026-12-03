@@ -33,7 +33,7 @@ type Client struct {
 
 func (c *Client) readPump() {
 	defer func() {
-		c.Hub.unregister <- c
+		c.Hub.Unregister(c)
 		c.Conn.Close()
 	}()
 	c.Conn.SetReadLimit(maxMessageSize)
@@ -48,7 +48,9 @@ func (c *Client) readPump() {
 			break
 		}
 		message = bytes.TrimSpace(bytes.Replace(message, newline, space, -1))
-		c.Hub.broadcast <- message
+		if !c.Hub.Broadcast(message) {
+			return
+		}
 	}
 }
 
@@ -92,7 +94,10 @@ func (c *Client) writePump() {
 
 func PeerChatConn(c *websocket.Conn, hub *Hub) {
 	client := &Client{Hub: hub, Conn: c, Send: make(chan []byte, 256)}
-	client.Hub.register <- client
+	if !hub.Register(client) {
+		c.Close()
+		return
+	}
 
 	go client.writePump()
 	client.readPump()

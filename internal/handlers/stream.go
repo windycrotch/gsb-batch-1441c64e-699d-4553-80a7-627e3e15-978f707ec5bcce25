@@ -3,7 +3,7 @@ package handlers
 import (
 	"fmt"
 	"os"
-	"time"
+
 	w "v/pkg/webrtc"
 
 	"github.com/gofiber/fiber/v2"
@@ -11,7 +11,7 @@ import (
 )
 
 func Stream(c *fiber.Ctx) error {
-	suuid := c.Params("suuid")
+	suuid := paramID(c, "suuid")
 	if suuid == "" {
 		c.Status(400)
 		return nil
@@ -22,9 +22,7 @@ func Stream(c *fiber.Ctx) error {
 		ws = "wss"
 	}
 
-	w.RoomsLock.Lock()
-	if _, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
+	if room := w.LookupStream(suuid); room != nil {
 		return c.Render("stream", fiber.Map{
 			"StreamWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/websocket", ws, c.Hostname(), suuid),
 			"ChatWebsocketAddr":   fmt.Sprintf("%s://%s/stream/%s/chat/websocket", ws, c.Hostname(), suuid),
@@ -32,7 +30,6 @@ func Stream(c *fiber.Ctx) error {
 			"Type":                "stream",
 		}, "layouts/main")
 	}
-	w.RoomsLock.Unlock()
 
 	return c.Render("stream", fiber.Map{
 		"NoStream": "true",
@@ -41,48 +38,30 @@ func Stream(c *fiber.Ctx) error {
 }
 
 func StreamWebsocket(c *websocket.Conn) {
-	suuid := c.Params("suuid")
+	suuid := paramIDConn(c, "suuid")
 	if suuid == "" {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		w.StreamConn(c, stream.Peers)
+	room, ok := w.AcquireExistingStream(suuid)
+	if !ok {
 		return
 	}
-	w.RoomsLock.Unlock()
+
+	w.StreamConn(c, room)
 }
 
 func StreamViewerWebsocket(c *websocket.Conn) {
-	suuid := c.Params("suuid")
+	suuid := paramIDConn(c, "suuid")
 	if suuid == "" {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		viewerConn(c, stream.Peers)
+	room, ok := w.AcquireExistingStream(suuid)
+	if !ok {
+		c.Close()
 		return
 	}
-	w.RoomsLock.Unlock()
-}
-
-func viewerConn(c *websocket.Conn, p *w.Peers) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	defer c.Close()
-
-	for {
-		select {
-		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
-		}
-	}
+	defer w.ReleaseRoom(room)
+	viewerConn(c, room)
 }

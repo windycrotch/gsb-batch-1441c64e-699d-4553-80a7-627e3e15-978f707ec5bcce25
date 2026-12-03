@@ -13,39 +13,33 @@ func RoomChat(c *fiber.Ctx) error {
 }
 
 func RoomChatWebsocket(c *websocket.Conn) {
-	uuid := c.Params("uuid")
+	uuid := paramIDConn(c, "uuid")
 	if uuid == "" {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	room := w.Rooms[uuid]
-	w.RoomsLock.Unlock()
-	if room == nil {
+	room, ok := w.AcquireExistingRoom(uuid)
+	if !ok {
+		c.Close()
 		return
 	}
-	if room.Hub == nil {
-		return
-	}
+	defer w.ReleaseRoom(room)
+
 	chat.PeerChatConn(c.Conn, room.Hub)
 }
 
 func StreamChatWebsocket(c *websocket.Conn) {
-	suuid := c.Params("suuid")
+	suuid := paramIDConn(c, "suuid")
 	if suuid == "" {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		if stream.Hub == nil {
-			hub := chat.NewHub()
-			stream.Hub = hub
-			go hub.Run()
-		}
-		chat.PeerChatConn(c.Conn, stream.Hub)
+	room, ok := w.AcquireExistingStream(suuid)
+	if !ok {
+		c.Close()
 		return
 	}
-	w.RoomsLock.Unlock()
+	defer w.ReleaseRoom(room)
+
+	chat.PeerChatConn(c.Conn, room.Hub)
 }

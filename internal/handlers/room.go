@@ -4,15 +4,12 @@ import (
 	"fmt"
 	"os"
 	"time"
-	"v/pkg/chat"
-	w "v/pkg/webrtc"
 
-	"crypto/sha256"
+	w "v/pkg/webrtc"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
 	guuid "github.com/google/uuid"
-	"github.com/pion/webrtc/v3"
 )
 
 func RoomCreate(c *fiber.Ctx) error {
@@ -20,7 +17,7 @@ func RoomCreate(c *fiber.Ctx) error {
 }
 
 func Room(c *fiber.Ctx) error {
-	uuid := c.Params("uuid")
+	uuid := paramID(c, "uuid")
 	if uuid == "" {
 		c.Status(400)
 		return nil
@@ -31,7 +28,10 @@ func Room(c *fiber.Ctx) error {
 		ws = "wss"
 	}
 
-	uuid, suuid, _ := createOrGetRoom(uuid)
+	// Rendering the page does not count as a live connection: the room is
+	// created (or reused) here, but its idle grace keeps running until a
+	// websocket actually acquires it.
+	uuid, suuid, _ := w.GetOrCreateRoom(uuid)
 	return c.Render("peer", fiber.Map{
 		"RoomWebsocketAddr":   fmt.Sprintf("%s://%s/room/%s/websocket", ws, c.Hostname(), uuid),
 		"RoomLink":            fmt.Sprintf("%s://%s/room/%s", c.Protocol(), c.Hostname(), uuid),
@@ -43,75 +43,56 @@ func Room(c *fiber.Ctx) error {
 }
 
 func RoomWebsocket(c *websocket.Conn) {
-	uuid := c.Params("uuid")
+	uuid := paramIDConn(c, "uuid")
 	if uuid == "" {
 		return
 	}
 
-	_, _, room := createOrGetRoom(uuid)
-	w.RoomConn(c, room.Peers)
-}
-
-func createOrGetRoom(uuid string) (string, string, *w.Room) {
-	w.RoomsLock.Lock()
-	defer w.RoomsLock.Unlock()
-
-	h := sha256.New()
-	h.Write([]byte(uuid))
-	suuid := fmt.Sprintf("%x", h.Sum(nil))
-
-	if room := w.Rooms[uuid]; room != nil {
-		if _, ok := w.Streams[suuid]; !ok {
-			w.Streams[suuid] = room
-		}
-		return uuid, suuid, room
+	room, ok := w.AcquireRoom(uuid)
+	if !ok {
+		return
 	}
 
-	hub := chat.NewHub()
-	p := &w.Peers{}
-	p.TrackLocals = make(map[string]*webrtc.TrackLocalStaticRTP)
-	room := &w.Room{
-		Peers: p,
-		Hub:   hub,
-	}
-
-	w.Rooms[uuid] = room
-	w.Streams[suuid] = room
-
-	go hub.Run()
-	return uuid, suuid, room
+	// RoomConn releases the reference when the connection ends.
+	w.RoomConn(c, room)
 }
 
+// RoomViewerWebsocket pushes the live participant count. It only attaches
+// while the room exists; once the room is reclaimed the pump exits and the
+// socket is closed, so old viewers stop receiving updates.
 func RoomViewerWebsocket(c *websocket.Conn) {
-	uuid := c.Params("uuid")
+	uuid := paramIDConn(c, "uuid")
 	if uuid == "" {
 		return
 	}
 
-	w.RoomsLock.Lock()
-	if peer, ok := w.Rooms[uuid]; ok {
-		w.RoomsLock.Unlock()
-		roomViewerConn(c, peer.Peers)
+	room, ok := w.AcquireExistingRoom(uuid)
+	if !ok {
+		c.Close()
 		return
 	}
-	w.RoomsLock.Unlock()
+	defer w.ReleaseRoom(room)
+	viewerConn(c, room)
 }
 
-func roomViewerConn(c *websocket.Conn, p *w.Peers) {
+// viewerConn is shared by room and stream viewers; it stops as soon as the
+// room is reclaimed (room.Done closes).
+func viewerConn(c *websocket.Conn, room *w.Room) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	defer c.Close()
 
-	for {
-		select {
-		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
+	w.ViewerPump(room.Done(), ticker.C, room.PeersList().ConnectionCount, func(count string) error {
+		writer, err := c.Conn.NextWriter(websocket.TextMessage)
+		if err != nil {
+			return err
 		}
-	}
+		if _, err := writer.Write([]byte(count)); err != nil {
+			writer.Close()
+			return err
+		}
+		return writer.Close()
+	})
 }
 
 type websocketMessage struct {

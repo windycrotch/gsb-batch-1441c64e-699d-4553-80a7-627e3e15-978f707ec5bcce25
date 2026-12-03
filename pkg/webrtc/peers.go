@@ -41,12 +41,24 @@ var (
 type Room struct {
 	Peers *Peers
 	Hub   *chat.Hub
+
+	uuid  string
+	suuid string
+
+	// mu guards refs (live connections), timer (pending reclaim) and closed.
+	// It is always taken while holding RoomsLock, never before it.
+	mu     sync.Mutex
+	refs   int
+	timer  *time.Timer
+	closed bool
+	done   chan struct{}
 }
 
 type Peers struct {
 	ListLock    sync.RWMutex
 	Connections []PeerConnectionState
 	TrackLocals map[string]*webrtc.TrackLocalStaticRTP
+	closed      bool
 }
 
 type PeerConnectionState struct {
@@ -92,12 +104,57 @@ func (p *Peers) RemoveTrack(t *webrtc.TrackLocalStaticRTP) {
 	delete(p.TrackLocals, t.ID())
 }
 
+// AddConnection appends a peer unless the room has been reclaimed. It reports
+// false when the caller should tear its connection down instead of adopting it.
+func (p *Peers) AddConnection(state PeerConnectionState) bool {
+	p.ListLock.Lock()
+	defer p.ListLock.Unlock()
+	if p.closed {
+		return false
+	}
+	p.Connections = append(p.Connections, state)
+	return true
+}
+
+// Close detaches every peer connection from the room. It is called when the
+// room is reclaimed; it is idempotent and never blocks on a dead peer.
+func (p *Peers) Close() {
+	p.ListLock.Lock()
+	p.closed = true
+	connections := p.Connections
+	p.Connections = nil
+	for id := range p.TrackLocals {
+		delete(p.TrackLocals, id)
+	}
+	p.ListLock.Unlock()
+
+	for i := range connections {
+		if connections[i].PeerConnection != nil {
+			_ = connections[i].PeerConnection.Close()
+		}
+		if connections[i].Websocket != nil && connections[i].Websocket.Conn != nil {
+			_ = connections[i].Websocket.Conn.Close()
+		}
+	}
+}
+
+// ConnectionCount returns the number of live peer connections.
+func (p *Peers) ConnectionCount() int {
+	p.ListLock.RLock()
+	defer p.ListLock.RUnlock()
+	return len(p.Connections)
+}
+
 func (p *Peers) SignalPeerConnections() {
 	p.ListLock.Lock()
 	defer func() {
 		p.ListLock.Unlock()
 		p.DispatchKeyFrame()
 	}()
+
+	if p.closed || len(p.Connections) == 0 {
+		return
+	}
 
 	attemptSync := func() (tryAgain bool) {
 		for i := range p.Connections {

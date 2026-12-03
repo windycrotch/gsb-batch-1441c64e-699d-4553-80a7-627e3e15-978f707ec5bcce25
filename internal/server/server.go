@@ -2,6 +2,7 @@ package server
 
 import (
 	"flag"
+	"log"
 	"os"
 	"time"
 
@@ -34,6 +35,7 @@ func Run() error {
 	app.Use(cors.New())
 
 	app.Get("/", handlers.Welcome)
+	app.Get("/debug/rooms", handlers.DebugRooms)
 	app.Get("/room/create", handlers.RoomCreate)
 	app.Get("/room/:uuid", handlers.Room)
 	app.Get("/room/:uuid/websocket", websocket.New(handlers.RoomWebsocket, websocket.Config{
@@ -50,8 +52,8 @@ func Run() error {
 	app.Get("/stream/:suuid/viewer/websocket", websocket.New(handlers.StreamViewerWebsocket))
 	app.Static("/", "./assets")
 
-	w.Rooms = make(map[string]*w.Room)
-	w.Streams = make(map[string]*w.Room)
+	w.InitRegistry()
+	w.SetRoomIdleTimeout(roomIdleTimeout())
 	go dispatchKeyFrames()
 	if *cert != "" {
 		return app.ListenTLS(*addr, *cert, *key)
@@ -61,8 +63,30 @@ func Run() error {
 
 func dispatchKeyFrames() {
 	for range time.NewTicker(time.Second * 3).C {
+		w.RoomsLock.RLock()
+		rooms := make([]*w.Room, 0, len(w.Rooms))
 		for _, room := range w.Rooms {
+			rooms = append(rooms, room)
+		}
+		w.RoomsLock.RUnlock()
+
+		for _, room := range rooms {
+			if room.IsClosed() {
+				continue
+			}
 			room.Peers.DispatchKeyFrame()
 		}
 	}
+}
+
+// roomIdleTimeout lets the grace period be tuned without a rebuild, e.g.
+// ROOM_IDLE_TIMEOUT=5s for a local demo.
+func roomIdleTimeout() time.Duration {
+	if raw := os.Getenv("ROOM_IDLE_TIMEOUT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+		log.Printf("ignoring invalid ROOM_IDLE_TIMEOUT=%q", raw)
+	}
+	return w.IdleTimeout()
 }
