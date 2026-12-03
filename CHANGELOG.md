@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- **Queue limit bypass** — `MESSAGES__QUEUE__MAX_PENDING` is now enforced inside the statistics refresh window. Messages enqueued after the last refresh count toward the limit immediately, and the enqueue path re-reads the pending count instead of trusting the cached snapshot, so a stale snapshot can no longer let a device exceed the limit. A failed statistics read now fails the enqueue with `ErrQueueStatsUnavailable` instead of being treated as "no limit"; a failed statistics write only logs a warning. After a refresh, the cached statistics match the database pending count.
+- **Cancellation and device reports** — a device state report can no longer overwrite a message that is `Cancelling` or `Cancelled` back to `Processed`/`Sent`/`Delivered`/`Failed`. State history and recipient states are preserved until the device confirms the cancellation, after which the message is stably `Cancelled`. Cancelling an already processed or failed message is refused without changing its state.
+
 ### New Features
 
 #### Device state

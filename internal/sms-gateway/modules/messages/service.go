@@ -23,17 +23,26 @@ type EnqueueOptions struct {
 	SkipPhoneValidation bool
 }
 
+// eventNotifier publishes device notifications. *events.Service implements it;
+// the interface keeps the service testable without the whole event stack.
+type eventNotifier interface {
+	Notify(userID string, deviceID *string, event events.Event) error
+}
+
 type Service struct {
 	config Config
 
 	limiter   *Limiter
 	messages  *Repository
-	eventsSvc *events.Service
+	eventsSvc eventNotifier
 
 	metrics       *metrics
 	cache         *stateCache
 	countCache    *countCache
 	hashingWorker *hashingWorker
+
+	// messageLocks serializes state reports and cancellations of one message.
+	messageLocks *keyedMutex
 
 	logger *zap.Logger
 	idgen  func() string
@@ -66,6 +75,8 @@ func NewService(
 		countCache:    countCache,
 		hashingWorker: hashingTask,
 
+		messageLocks: newKeyedMutex(),
+
 		logger: logger,
 		idgen:  idgen,
 	}
@@ -94,16 +105,22 @@ func (s *Service) SelectPending(deviceID string, order Order) ([]Message, error)
 }
 
 func (s *Service) UpdateState(device *devices.Device, message MessageStateInput) error {
+	if message.State == ProcessingStatePending {
+		message.State = ProcessingStateProcessed
+	}
+
+	// Serialize with CancelMessage on the same message: the report must observe
+	// either the state before the cancellation or after it, never a partially
+	// applied one, and the cached snapshot must match that observation.
+	unlock := s.messageLocks.Lock(messageLockKey(device.UserID, message.ID))
+	defer unlock()
+
 	existing, err := s.messages.get(
 		*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
 		*new(SelectOptions).IncludeContent(),
 	)
 	if err != nil {
 		return err
-	}
-
-	if message.State == ProcessingStatePending {
-		message.State = ProcessingStateProcessed
 	}
 
 	existing.State = message.State
@@ -120,11 +137,41 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 	)
 	existing.Recipients = s.recipientsStateToModel(message.Recipients, existing.IsHashed)
 
-	if updErr := s.messages.UpdateState(&existing); updErr != nil {
+	applied, updErr := s.messages.updateStateFromDevice(&existing)
+	if updErr != nil {
+		// A report that would overwrite a cancellation is not an error the device
+		// can act on: the cancel request already won, so treat it as a no-op.
+		if errors.Is(updErr, ErrMessageStateLocked) {
+			s.logger.Debug(
+				"ignored message state report that would overwrite cancellation",
+				zap.String("id", message.ID),
+				zap.String("state", string(message.State)),
+			)
+			return nil
+		}
+
 		return updErr
 	}
 
-	state, err := existing.toStateDomain()
+	if !applied {
+		return nil
+	}
+
+	// Reload the stored message so the cached state (including the state history
+	// and recipient states) matches what a later read from the database returns.
+	stored, reloadErr := s.messages.get(
+		*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
+		*new(SelectOptions).IncludeContent().IncludeRecipients().IncludeStates(),
+	)
+	if reloadErr != nil {
+		if errors.Is(reloadErr, ErrMessageNotFound) {
+			return nil
+		}
+
+		return reloadErr
+	}
+
+	state, err := stored.toStateDomain()
 	if err != nil {
 		return err
 	}
@@ -132,13 +179,13 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 	if cacheErr := s.cache.Set(
 		context.Background(),
 		device.UserID,
-		existing.ExtID,
+		stored.ExtID,
 		state,
 	); cacheErr != nil {
-		s.logger.Warn("failed to cache message", zap.String("id", existing.ExtID), zap.Error(cacheErr))
+		s.logger.Warn("failed to cache message", zap.String("id", stored.ExtID), zap.Error(cacheErr))
 	}
-	s.hashingWorker.Enqueue(existing.ID)
-	s.metrics.IncTotal(string(existing.State))
+	s.hashingWorker.Enqueue(stored.ID)
+	s.metrics.IncTotal(string(stored.State))
 
 	return nil
 }
@@ -189,6 +236,12 @@ func (s *Service) GetState(userID string, id string) (*MessageState, error) {
 	}
 	s.metrics.IncCache(false)
 
+	return s.reloadState(userID, id)
+}
+
+// reloadState reads the message from the database and refreshes the cached
+// snapshot with what it read, bypassing the cache.
+func (s *Service) reloadState(userID string, id string) (*MessageState, error) {
 	message, err := s.messages.get(
 		*new(SelectFilter).WithExtID(id).WithUserID(userID),
 		*new(SelectOptions).IncludeRecipients().IncludeDevice().IncludeStates().IncludeContent(),
@@ -203,7 +256,7 @@ func (s *Service) GetState(userID string, id string) (*MessageState, error) {
 		return nil, err
 	}
 
-	state, err = message.toStateDomain()
+	state, err := message.toStateDomain()
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +271,11 @@ func (s *Service) GetState(userID string, id string) (*MessageState, error) {
 // CancelMessage transitions a pending message to Cancelling state.
 // Returns an error if the message is not in Pending state.
 func (s *Service) CancelMessage(userID string, id string) (*MessageState, error) {
+	// Serialize with UpdateState on the same message so the state read below, the
+	// transition and the cache write cannot interleave with a device report.
+	unlock := s.messageLocks.Lock(messageLockKey(userID, id))
+	defer unlock()
+
 	message, err := s.messages.get(
 		*new(SelectFilter).WithExtID(id).WithUserID(userID),
 		*new(SelectOptions).IncludeDevice().IncludeStates(),
@@ -234,6 +292,15 @@ func (s *Service) CancelMessage(userID string, id string) (*MessageState, error)
 		s.logger.Warn("failed to invalidate message cache", zap.String("id", id), zap.Error(cacheErr))
 	}
 
+	// Read the state after the transition while still holding the lock and skip
+	// the cache read, so the returned and cached state is the cancellation state
+	// even if the delete below failed or a report raced with this request. The
+	// reload also refreshes the cached snapshot with what the database holds.
+	state, stateErr := s.reloadState(userID, id)
+	if stateErr != nil {
+		return nil, stateErr
+	}
+
 	// Notify device about cancellation
 	go func(userID, deviceID, messageID string) {
 		if ntfErr := s.eventsSvc.Notify(userID, &deviceID, events.NewMessageCancelledEvent(messageID)); ntfErr != nil {
@@ -246,7 +313,7 @@ func (s *Service) CancelMessage(userID string, id string) (*MessageState, error)
 		}
 	}(userID, message.DeviceID, id)
 
-	return s.GetState(userID, id)
+	return state, nil
 }
 
 func (s *Service) Enqueue(
@@ -266,12 +333,18 @@ func (s *Service) Enqueue(
 
 	msg, err := s.prepareMessage(device, message, opts)
 	if err != nil {
+		s.limiter.Release(device.ID)
 		return nil, err
 	}
 
 	if insErr := s.messages.Insert(msg); insErr != nil {
+		s.limiter.Release(device.ID)
 		return nil, insErr
 	}
+
+	// The message is stored: it is no longer in flight, but its slot stays
+	// reserved until the next stats refresh counts it.
+	s.limiter.Commit(device.ID)
 
 	state, err := msg.toStateDomain()
 	if err != nil {

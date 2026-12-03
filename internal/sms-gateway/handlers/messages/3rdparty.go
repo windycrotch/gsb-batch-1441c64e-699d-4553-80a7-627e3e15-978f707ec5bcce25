@@ -333,7 +333,10 @@ func (h *ThirdPartyController) errorHandler(c *fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusNotFound, err.Error())
 	case errors.Is(err, messages.ErrMessageAlreadyExists):
 		return fiber.NewError(fiber.StatusConflict, messages.ErrMessageAlreadyExists.Error())
-	case errors.Is(err, messages.ErrQueueLimitExceeded):
+	case errors.Is(err, messages.ErrQueueLimitExceeded),
+		errors.Is(err, messages.ErrQueueStatsUnavailable):
+		// Both mean "the device queue cannot accept the message right now": the
+		// limit is reached, or its statistics cannot be read to prove otherwise.
 		return fiber.NewError(fiber.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, messages.ErrMessageNotPending):
 		return fiber.NewError(fiber.StatusConflict, err.Error())

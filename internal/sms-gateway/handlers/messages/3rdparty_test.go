@@ -91,6 +91,12 @@ func TestThirdPartyControllerErrorHandler(t *testing.T) {
 			wantBody:   `{"message":"failed to enqueue message: queue limits exceeded"}`,
 		},
 		{
+			name:       "queue stats unavailable keeps 503",
+			handlerErr: fmt.Errorf(enqueueWrap, messages.ErrQueueStatsUnavailable),
+			wantStatus: fiber.StatusServiceUnavailable,
+			wantBody:   `{"message":"failed to enqueue message: queue stats unavailable"}`,
+		},
+		{
 			name:       "not pending keeps 409",
 			handlerErr: fmt.Errorf(enqueueWrap, messages.ErrMessageNotPending),
 			wantStatus: fiber.StatusConflict,
