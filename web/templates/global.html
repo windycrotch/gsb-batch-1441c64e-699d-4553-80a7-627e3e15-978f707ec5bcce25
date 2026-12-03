@@ -1,0 +1,267 @@
+{{define "global.html"}}
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>{{.Title}} - stegodon – ssh-first fediverse blog</title>
+
+        <!-- SEO Meta Tags -->
+        <meta name="description" content="Stegodon is an SSH-first federated blog platform. Connect via SSH to write and share posts that federate to the Fediverse via ActivityPub." />
+        <meta name="keywords" content="fediverse, activitypub, ssh, blog, terminal, mastodon, federated, decentralized" />
+        <meta name="author" content="stegodon" />
+        <link rel="canonical" href="https://{{.Host}}/" />
+
+        <!-- Open Graph / Facebook -->
+        <meta property="og:type" content="website" />
+        <meta property="og:url" content="https://{{.Host}}/" />
+        <meta property="og:title" content="{{.Title}} - stegodon – ssh-first fediverse blog" />
+        <meta property="og:description" content="SSH-first federated blog platform. Connect via terminal to write posts that federate to the Fediverse via ActivityPub." />
+        <meta property="og:site_name" content="stegodon" />
+
+        <!-- Twitter Card -->
+        <meta name="twitter:card" content="summary" />
+        <meta name="twitter:url" content="https://{{.Host}}/" />
+        <meta name="twitter:title" content="{{.Title}} - stegodon" />
+        <meta name="twitter:description" content="SSH-first federated blog platform connecting to the Fediverse" />
+
+        <!-- Favicon -->
+        <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23000'/><text x='50' y='70' text-anchor='middle' font-family='monospace' font-size='70' font-weight='bold' fill='%2300ff7f'>S</text></svg>">
+        <link rel="stylesheet" href="/static/style.css">
+    </head>
+    <body>
+        <div class="layout">
+            <div class="sidebar minimized">
+                <div class="sidebar-header">
+                    <h1><a href="/"><span class="emoji">🦣</span> stegodon</a></h1>
+                    <span class="version">v{{.Version}}</span>
+                    <span class="toggle-btn"><span></span><span></span><span></span></span>
+                </div>
+
+                {{range .InfoBoxes}}
+                <div class="info-box">
+                    <h3>{{.TitleHTML}}</h3>
+                    <div class="info-box-content">
+                        {{.ContentHTML}}
+                    </div>
+                </div>
+                {{end}}
+            </div>
+
+            <div class="sidebar-backdrop"></div>
+
+            <div class="main-content">
+                <div class="content-wrapper">
+                    <div class="timeline">
+                        <div class="timeline-header">
+                            <h2>global timeline</h2>
+                            <div class="timeline-nav">
+                                <a href="/" class="timeline-link">local</a>
+                                <span class="timeline-separator">•</span>
+                                <a href="/global" class="timeline-link active">global</a>
+                            </div>
+                        </div>
+                        {{if .ServerMessage}}
+                        <div class="server-message">
+                            <strong>📢 Server Message:</strong> {{.ServerMessage.MessageHTML}}
+                        </div>
+                        {{end}}
+                    </div>
+
+                    {{if .Posts}} {{range .Posts}}
+                    <div class="post">
+                        {{if .BoostedBy}}
+                        <div class="boost-indicator">
+                            <span class="boost-icon">🔁</span> {{.BoostedBy}} boosted
+                        </div>
+                        {{end}}
+                        <div class="post-meta">
+                            {{if .IsRemote}}
+                                <a href="{{.ProfileURL}}" class="post-author remote-author" target="_blank" rel="noopener noreferrer">{{.Username}}</a>
+                            {{else}}
+                                <a href="{{.ProfileURL}}" class="post-author">@{{.Username}}</a>
+                            {{end}}
+                            {{if .PostURL}}
+                                <a href="{{.PostURL}}" class="post-permalink" target="_blank" rel="noopener noreferrer">#</a>
+                            {{else}}
+                                <a href="/u/{{.Username}}/{{.NoteId}}" class="post-permalink">#</a>
+                            {{end}}
+                        </div>
+                        <div class="post-content">
+                            <p class="post-time">{{.TimeAgo}}</p>
+                            <p class="post-text">{{.MessageHTML}}</p>
+                        </div>
+                        {{if or (gt .ReplyCount 0) (gt .LikeCount 0) (gt .BoostCount 0)}}
+                        <div class="post-footer">
+                            {{if gt .LikeCount 0}}
+                                <span class="like-count engagement-trigger" data-type="likes" data-note-id="{{.NoteId}}" data-object-uri="{{.ObjectURI}}" data-is-remote="{{.IsRemote}}" style="cursor: pointer;">
+                                    <span class="icon">⭐</span> {{.LikeCount}}
+                                </span>
+                            {{end}}
+                            {{if gt .BoostCount 0}}
+                                <span class="boost-count engagement-trigger" data-type="boosts" data-note-id="{{.NoteId}}" data-object-uri="{{.ObjectURI}}" data-is-remote="{{.IsRemote}}" style="cursor: pointer;">
+                                    <span class="icon">🔁</span> {{.BoostCount}}
+                                </span>
+                            {{end}}
+                            {{if gt .ReplyCount 0}}
+                                {{if .IsRemote}}
+                                    <a href="{{.PostURL}}" class="reply-count" target="_blank" rel="noopener noreferrer"><span class="icon">💬</span> {{.ReplyCount}}</a>
+                                {{else}}
+                                    <a href="/u/{{.Username}}/{{.NoteId}}" class="reply-count"><span class="icon">💬</span> {{.ReplyCount}}</a>
+                                {{end}}
+                            {{end}}
+                        </div>
+                        {{end}}
+                    </div>
+                    {{end}} {{if or .HasPrev .HasNext}}
+                    <div class="pagination">
+                        <div>
+                            {{if .HasPrev}}
+                            <a href="/global?page={{.PrevPage}}">← previous</a>
+                            {{else}}
+                            <span>← previous</span>
+                            {{end}}
+                        </div>
+                        <div>
+                            {{if .HasNext}}
+                            <a href="/global?page={{.NextPage}}">next →</a>
+                            {{else}}
+                            <span>next →</span>
+                            {{end}}
+                        </div>
+                    </div>
+                    {{end}} {{else}}
+                    <div class="empty-state">
+                        no posts yet. connect via SSH and be the first to post!
+                    </div>
+                    {{end}}
+                </div>
+            </div>
+        </div>
+
+        <!-- Engagement Modal -->
+        <div id="engagement-modal" class="modal" style="display: none;">
+            <div class="modal-content">
+                <span class="modal-close">&times;</span>
+                <h3 id="modal-title"></h3>
+                <div id="modal-body">Loading...</div>
+            </div>
+        </div>
+
+        <script>
+            // Mobile toggle handler
+            const sidebar = document.querySelector(".sidebar");
+            const toggleBtn = document.querySelector(".toggle-btn");
+            const backdrop = document.querySelector(".sidebar-backdrop");
+
+            if (toggleBtn) {
+                // Toggle sidebar on button click
+                toggleBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    sidebar.classList.toggle("minimized");
+                    const isOpen = !sidebar.classList.contains("minimized");
+                    if (backdrop) {
+                        backdrop.classList.toggle("active", isOpen);
+                    }
+                    document.body.classList.toggle("menu-open", isOpen);
+                });
+
+                // Close sidebar when clicking backdrop
+                if (backdrop) {
+                    backdrop.addEventListener("click", () => {
+                        sidebar.classList.add("minimized");
+                        backdrop.classList.remove("active");
+                        document.body.classList.remove("menu-open");
+                    });
+                }
+            }
+
+            // Engagement modal handler
+            const modal = document.getElementById("engagement-modal");
+            const modalClose = document.querySelector(".modal-close");
+            const modalTitle = document.getElementById("modal-title");
+            const modalBody = document.getElementById("modal-body");
+
+            // Add click handlers to engagement triggers
+            document.querySelectorAll(".engagement-trigger").forEach(trigger => {
+                trigger.addEventListener("click", async (e) => {
+                    e.preventDefault();
+                    const type = trigger.dataset.type;
+                    const noteId = trigger.dataset.noteId;
+                    const objectUri = trigger.dataset.objectUri;
+                    const isRemote = trigger.dataset.isRemote === "true";
+
+                    if (type === "likes") {
+                        await showEngagement("Liked by", noteId, objectUri, isRemote, "likes");
+                    } else if (type === "boosts") {
+                        await showEngagement("Boosted by", noteId, objectUri, isRemote, "boosts");
+                    }
+                });
+            });
+
+            async function showEngagement(title, noteId, objectUri, isRemote, type) {
+                modalTitle.textContent = title;
+                modalBody.innerHTML = "Loading...";
+                modal.style.display = "flex";
+
+                try {
+                    let url;
+                    if (isRemote) {
+                        // For remote posts, use query parameter to avoid URL encoding issues
+                        url = `/api/engagement/by-uri/${type}?uri=${encodeURIComponent(objectUri)}`;
+                    } else {
+                        // For local posts, use note ID in path
+                        url = `/api/engagement/note-id/${noteId}/${type}`;
+                    }
+                    const response = await fetch(url);
+                    const data = await response.json();
+
+                    if (data.users && data.users.length > 0) {
+                        const userList = data.users.map(user => {
+                            let displayName, userUrl;
+
+                            // Check if this is a remote user (contains @domain)
+                            const parts = user.split("@").filter(p => p); // Remove empty strings
+                            if (parts.length === 2) {
+                                // Remote user: username@domain
+                                displayName = `@${user}`;
+                                userUrl = `https://${parts[1]}/@${parts[0]}`;
+                            } else {
+                                // Local user
+                                displayName = `@${user}`;
+                                userUrl = `/u/${user}`;
+                            }
+
+                            return `<div class="engagement-user"><a href="${userUrl}" class="user-link" target="_blank" rel="noopener noreferrer">${displayName}</a></div>`;
+                        }).join("");
+                        modalBody.innerHTML = userList;
+                    } else {
+                        modalBody.innerHTML = "<p>No engagement information available yet.</p>";
+                    }
+                } catch (error) {
+                    modalBody.innerHTML = "<p>Error loading engagement information.</p>";
+                    console.error("Error fetching engagement:", error);
+                }
+            }
+
+            // Close modal handlers
+            modalClose.addEventListener("click", () => {
+                modal.style.display = "none";
+            });
+
+            modal.addEventListener("click", (e) => {
+                if (e.target === modal) {
+                    modal.style.display = "none";
+                }
+            });
+
+            // Close modal on escape key
+            document.addEventListener("keydown", (e) => {
+                if (e.key === "Escape" && modal.style.display === "flex") {
+                    modal.style.display = "none";
+                }
+            });
+        </script>
+    </body>
+</html>
+{{end}}

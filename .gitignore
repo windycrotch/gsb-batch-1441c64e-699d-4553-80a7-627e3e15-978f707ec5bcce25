@@ -1,0 +1,13 @@
+/.ssh/
+/.idea/
+/go_build_*
+*.db
+*.db-shm
+*.db-wal
+/stegodon
+.DS_Store
+.ngrok_domain
+/remote
+coverage.out
+/dist/
+.claude/

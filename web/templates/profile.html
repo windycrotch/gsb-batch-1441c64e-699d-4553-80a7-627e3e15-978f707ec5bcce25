@@ -1,0 +1,260 @@
+{{define "profile.html"}}
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>{{.Title}} - stegodon – ssh-first fediverse blog</title>
+
+        <!-- SEO Meta Tags -->
+        <meta name="description" content="{{.User.DisplayName}} (@{{.User.Username}}) on stegodon. {{if .User.Summary}}{{.User.Summary}}{{else}}SSH-first federated blog on the Fediverse.{{end}}" />
+        <meta name="keywords" content="{{.User.Username}}, fediverse, activitypub, blog, mastodon, federated" />
+        <meta name="author" content="{{.User.Username}}" />
+        <link rel="canonical" href="https://{{.Host}}/{{.User.Username}}" />
+
+        <!-- Open Graph / Facebook -->
+        <meta property="og:type" content="profile" />
+        <meta property="og:url" content="https://{{.Host}}/{{.User.Username}}" />
+        <meta property="og:title" content="{{.User.DisplayName}} (@{{.User.Username}}) - stegodon" />
+        <meta property="og:description" content="{{if .User.Summary}}{{.User.Summary}}{{else}}View posts from {{.User.DisplayName}} on stegodon, an SSH-first federated blog platform.{{end}}" />
+        <meta property="og:site_name" content="stegodon" />
+        <meta property="profile:username" content="{{.User.Username}}" />
+
+        <!-- Twitter Card -->
+        <meta name="twitter:card" content="summary" />
+        <meta name="twitter:url" content="https://{{.Host}}/{{.User.Username}}" />
+        <meta name="twitter:title" content="{{.User.DisplayName}} (@{{.User.Username}})" />
+        <meta name="twitter:description" content="{{if .User.Summary}}{{.User.Summary}}{{else}}Posts from {{.User.DisplayName}} on stegodon{{end}}" />
+
+        <!-- Favicon -->
+        <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23000'/><text x='50' y='70' text-anchor='middle' font-family='monospace' font-size='70' font-weight='bold' fill='%2300ff7f'>S</text></svg>">
+        <link rel="stylesheet" href="/static/style.css">
+    </head>
+    <body>
+        <div class="layout">
+            <div class="sidebar minimized">
+                <div class="sidebar-header">
+                    <h1><a href="/"><span class="emoji">🦣</span> stegodon</a></h1>
+                    <span class="version">v{{.Version}}</span>
+                    <span class="toggle-btn"><span></span><span></span><span></span></span>
+                </div>
+
+                {{range .InfoBoxes}}
+                <div class="info-box">
+                    <h3>{{.TitleHTML}}</h3>
+                    <div class="info-box-content">
+                        {{.ContentHTML}}
+                    </div>
+                </div>
+                {{end}}
+            </div>
+
+            <div class="sidebar-backdrop"></div>
+
+            <div class="main-content">
+                <div class="content-wrapper">
+                    <div class="profile-header">
+                        <h2>@{{.User.Username}}</h2>
+                        <a href="/" class="back-link">← back to timeline</a>
+                    </div>
+
+                    {{if .ServerMessage}}
+                    <div class="server-message">
+                        <strong>📢 Server Message:</strong> {{.ServerMessage.MessageHTML}}
+                    </div>
+                    {{end}}
+
+                    <div class="user-profile">
+                        <div class="user-avatar">
+                            {{if .User.AvatarURL}}
+                            <img src="{{.User.AvatarURL}}?v={{.User.AvatarVersion}}" alt="@{{.User.Username}}'s avatar" class="avatar-large">
+                            {{else}}
+                            <img src="/static/stegologo.png" alt="Default avatar" class="avatar-large">
+                            {{end}}
+                        </div>
+                        <div class="user-info">
+                            <p>
+                                <strong>posts:</strong>
+                                {{.TotalPosts}}
+                            </p>
+                            {{if .User.DisplayName}}
+                            <p>
+                                <strong>display name:</strong>
+                                {{.User.DisplayName}}
+                            </p>
+                            {{end}} {{if .User.Summary}}
+                            <p><strong>bio:</strong> {{.User.Summary}}</p>
+                            {{end}}
+                            <p><strong>joined:</strong> {{.User.JoinedAgo}}</p>
+                        </div>
+                    </div>
+
+                    {{if .Posts}} {{range .Posts}}
+                    <div class="post">
+                        <div class="post-meta">
+                            <span class="post-caption">{{.TimeAgo}}</span>
+                            <a href="/u/{{.Username}}/{{.NoteId}}" class="post-permalink">#</a>
+                        </div>
+                        <div class="post-content">
+                            <p class="post-text">{{.MessageHTML}}</p>
+                        </div>
+                        {{if or (gt .ReplyCount 0) (gt .LikeCount 0) (gt .BoostCount 0)}}
+                        <div class="post-footer">
+                            {{if gt .LikeCount 0}}
+                                <span class="like-count engagement-trigger" data-type="likes" data-note-id="{{.NoteId}}" style="cursor: pointer;">
+                                    <span class="icon">⭐</span> {{.LikeCount}}
+                                </span>
+                            {{end}}
+                            {{if gt .BoostCount 0}}
+                                <span class="boost-count engagement-trigger" data-type="boosts" data-note-id="{{.NoteId}}" style="cursor: pointer;">
+                                    <span class="icon">🔁</span> {{.BoostCount}}
+                                </span>
+                            {{end}}
+                            {{if gt .ReplyCount 0}}<a href="/u/{{.Username}}/{{.NoteId}}" class="reply-count"><span class="icon">💬</span> {{.ReplyCount}}</a>{{end}}
+                        </div>
+                        {{end}}
+                    </div>
+                    {{end}} {{if or .HasPrev .HasNext}}
+                    <div class="pagination">
+                        <div>
+                            {{if .HasPrev}}
+                            <a href="/u/{{$.User.Username}}?page={{.PrevPage}}"
+                                >← previous</a
+                            >
+                            {{else}}
+                            <span>← previous</span>
+                            {{end}}
+                        </div>
+                        <div>
+                            {{if .HasNext}}
+                            <a href="/u/{{$.User.Username}}?page={{.NextPage}}"
+                                >next →</a
+                            >
+                            {{else}}
+                            <span>next →</span>
+                            {{end}}
+                        </div>
+                    </div>
+                    {{end}} {{else}}
+                    <div class="empty-state">no posts yet.</div>
+                    {{end}}
+                </div>
+            </div>
+        </div>
+
+        <!-- Engagement Modal -->
+        <div id="engagement-modal" class="modal" style="display: none;">
+            <div class="modal-content">
+                <span class="modal-close">&times;</span>
+                <h3 id="modal-title"></h3>
+                <div id="modal-body">Loading...</div>
+            </div>
+        </div>
+
+        <script>
+            // Mobile toggle handler
+            const sidebar = document.querySelector(".sidebar");
+            const toggleBtn = document.querySelector(".toggle-btn");
+            const backdrop = document.querySelector(".sidebar-backdrop");
+
+            if (toggleBtn) {
+                // Toggle sidebar on button click
+                toggleBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    sidebar.classList.toggle("minimized");
+                    const isOpen = !sidebar.classList.contains("minimized");
+                    if (backdrop) {
+                        backdrop.classList.toggle("active", isOpen);
+                    }
+                    document.body.classList.toggle("menu-open", isOpen);
+                });
+
+                // Close sidebar when clicking backdrop
+                if (backdrop) {
+                    backdrop.addEventListener("click", () => {
+                        sidebar.classList.add("minimized");
+                        backdrop.classList.remove("active");
+                        document.body.classList.remove("menu-open");
+                    });
+                }
+            }
+
+            // Engagement modal handler
+            const modal = document.getElementById("engagement-modal");
+            const modalClose = document.querySelector(".modal-close");
+            const modalTitle = document.getElementById("modal-title");
+            const modalBody = document.getElementById("modal-body");
+
+            // Add click handlers to engagement triggers
+            document.querySelectorAll(".engagement-trigger").forEach(trigger => {
+                trigger.addEventListener("click", async (e) => {
+                    e.preventDefault();
+                    const type = trigger.dataset.type;
+                    const noteId = trigger.dataset.noteId;
+                    
+                    if (type === "likes") {
+                        await showEngagement("Liked by", noteId, "likes");
+                    } else if (type === "boosts") {
+                        await showEngagement("Boosted by", noteId, "boosts");
+                    }
+                });
+            });
+
+            async function showEngagement(title, noteId, type) {
+                modalTitle.textContent = title;
+                modalBody.innerHTML = "Loading...";
+                modal.style.display = "flex";
+                
+                try {
+                    const response = await fetch(`/api/engagement/${noteId}/${type}`);
+                    const data = await response.json();
+                    
+                    if (data.users && data.users.length > 0) {
+                        const userList = data.users.map(user => {
+                            let displayName, userUrl;
+                            
+                            // Check if this is a remote user (contains @domain)
+                            const parts = user.split("@").filter(p => p); // Remove empty strings
+                            if (parts.length === 2) {
+                                // Remote user: username@domain
+                                displayName = `@${user}`;
+                                userUrl = `https://${parts[1]}/@${parts[0]}`;
+                            } else {
+                                // Local user
+                                displayName = `@${user}`;
+                                userUrl = `/u/${user}`;
+                            }
+                            
+                            return `<div class="engagement-user"><a href="${userUrl}" class="user-link" target="_blank" rel="noopener noreferrer">${displayName}</a></div>`;
+                        }).join("");
+                        modalBody.innerHTML = userList;
+                    } else {
+                        modalBody.innerHTML = "<p>No engagement information available yet.</p>";
+                    }
+                } catch (error) {
+                    modalBody.innerHTML = "<p>Error loading engagement information.</p>";
+                    console.error("Error fetching engagement:", error);
+                }
+            }
+
+            // Close modal handlers
+            modalClose.addEventListener("click", () => {
+                modal.style.display = "none";
+            });
+
+            modal.addEventListener("click", (e) => {
+                if (e.target === modal) {
+                    modal.style.display = "none";
+                }
+            });
+
+            // Close modal on escape key
+            document.addEventListener("keydown", (e) => {
+                if (e.key === "Escape" && modal.style.display === "flex") {
+                    modal.style.display = "none";
+                }
+            });
+        </script>
+    </body>
+</html>
+{{end}}
