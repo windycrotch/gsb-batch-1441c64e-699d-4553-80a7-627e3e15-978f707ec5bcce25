@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,11 @@ import (
 	"github.com/bluvenr/hookrun/internal/config"
 	"github.com/bluvenr/hookrun/internal/logger"
 )
+
+// defaultRelayClientTTL is the lease requested when relay_client.ttl is not
+// configured. Without a lease an abruptly-dead downstream would leave a stale
+// target in the upstream registry forever, so the client always asks for one.
+const defaultRelayClientTTL = 120
 
 // RelayClient handles auto-registration and heartbeat with an upstream HookRun instance.
 type RelayClient struct {
@@ -27,6 +33,12 @@ type RelayClient struct {
 	failCount     int       // consecutive failure count for log degradation
 	lastHeartbeat time.Time // last successful heartbeat time
 	connected     bool      // current connection status
+
+	// reqMu serializes upstream register/unregister calls and gates the
+	// heartbeat on the stopped flag, so a heartbeat that was already in flight
+	// when Stop began can never re-register the target after unregistration.
+	reqMu   sync.Mutex
+	stopped bool
 }
 
 // ClientStatus represents the current relay client status.
@@ -49,11 +61,20 @@ func (rc *RelayClient) Status() ClientStatus {
 		Upstream:      rc.config.Upstream,
 		RegisteredURL: rc.url,
 		Tags:          rc.config.Tags,
-		TTL:           rc.config.TTL,
+		TTL:           rc.effectiveTTL(),
 		Connected:     rc.connected,
 		LastHeartbeat: rc.lastHeartbeat,
 		FailCount:     rc.failCount,
 	}
+}
+
+// effectiveTTL returns the lease requested from the upstream: the configured
+// TTL when positive, otherwise the default lease.
+func (rc *RelayClient) effectiveTTL() int {
+	if rc.config.TTL > 0 {
+		return rc.config.TTL
+	}
+	return defaultRelayClientTTL
 }
 
 // NewRelayClient creates a new relay client for auto-registration.
@@ -70,20 +91,20 @@ func NewRelayClient(cfg *config.RelayClientConfig, port int, log logger.LogWrite
 // Registration failure does not block startup — heartbeat will retry.
 func (rc *RelayClient) Start() {
 	rc.url = rc.resolveURL()
-	rc.logger.Info("Relay client: registering as %s (tags: %s, ttl: %ds)", rc.url, strings.Join(rc.config.Tags, ", "), rc.config.TTL)
+	rc.logger.Info("Relay client: registering as %s (tags: %s, ttl: %ds)", rc.url, strings.Join(rc.config.Tags, ", "), rc.effectiveTTL())
 
 	// Initial registration (non-blocking: failure is acceptable)
-	if err := rc.register(); err != nil {
-		rc.logger.Warn("Relay client: initial registration failed: %v (will retry via heartbeat)", err)
-		rc.mu.Lock()
-		rc.failCount = 1
-		rc.connected = false
-		rc.mu.Unlock()
-	} else {
+	if rc.registerSafely() {
 		rc.logger.Info("Relay client: registered successfully")
 		rc.mu.Lock()
 		rc.connected = true
 		rc.lastHeartbeat = time.Now()
+		rc.mu.Unlock()
+	} else {
+		rc.logger.Warn("Relay client: initial registration failed (will retry via heartbeat)")
+		rc.mu.Lock()
+		rc.failCount = 1
+		rc.connected = false
 		rc.mu.Unlock()
 	}
 
@@ -95,9 +116,21 @@ func (rc *RelayClient) Start() {
 // Safe to call multiple times — subsequent calls are no-ops.
 func (rc *RelayClient) Stop() {
 	rc.stopOnce.Do(func() {
+		// Mark stopped before tearing down the loop; registerSafely checks the
+		// same flag under reqMu, so once Stop acquires it no further
+		// registration can slip in before the unregister below.
+		rc.reqMu.Lock()
+		rc.stopped = true
+		rc.reqMu.Unlock()
+
 		close(rc.stop)
 
-		// Attempt unregistration with a short timeout
+		rc.mu.Lock()
+		rc.connected = false
+		rc.mu.Unlock()
+
+		// Attempt unregistration with a short timeout. This runs directly
+		// (not via registerSafely) so the stopped flag does not suppress it.
 		if err := rc.unregister(); err != nil {
 			rc.logger.Warn("Relay client: unregistration failed: %v", err)
 		} else {
@@ -178,15 +211,26 @@ func (rc *RelayClient) register() error {
 	body := map[string]interface{}{
 		"url":  rc.url,
 		"tags": rc.config.Tags,
+		"ttl":  rc.effectiveTTL(),
 	}
 	if rc.config.Token != "" {
 		body["token"] = rc.config.Token
 	}
-	if rc.config.TTL > 0 {
-		body["ttl"] = rc.config.TTL
-	}
 
 	return rc.sendRequest(http.MethodPost, "/api/relay/register", body, 10*time.Second)
+}
+
+// registerSafely performs a registration unless the client is stopping.
+// Holding reqMu across the stopped check and the HTTP call ensures Stop's
+// unregister cannot interleave with a heartbeat registration (no re-register
+// after unregister). Returns true when the registration succeeded.
+func (rc *RelayClient) registerSafely() bool {
+	rc.reqMu.Lock()
+	defer rc.reqMu.Unlock()
+	if rc.stopped {
+		return false
+	}
+	return rc.register() == nil
 }
 
 // unregister sends a DELETE /api/relay/register to the upstream.
@@ -238,10 +282,13 @@ func (rc *RelayClient) sendRequest(method, path string, body interface{}, timeou
 	return fmt.Errorf("upstream returned %d: %s", resp.StatusCode, errMsg)
 }
 
-// heartbeatLoop periodically re-registers with the upstream.
+// heartbeatLoop periodically re-registers with the upstream, refreshing the
+// registry lease. The interval is half the effective TTL (min 10s) so a
+// transient network blip leaves room for the retry before the lease expires;
+// a successful heartbeat restores the connected state.
 func (rc *RelayClient) heartbeatLoop() {
 	// Interval = ttl / 2, minimum 10s
-	interval := time.Duration(rc.config.TTL/2) * time.Second
+	interval := time.Duration(rc.effectiveTTL()/2) * time.Second
 	if interval < 10*time.Second {
 		interval = 10 * time.Second
 	}
@@ -252,7 +299,11 @@ func (rc *RelayClient) heartbeatLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			if err := rc.register(); err != nil {
+			err := rc.heartbeatOnce()
+			if err != nil {
+				if errors.Is(err, errClientStopped) {
+					return
+				}
 				rc.mu.Lock()
 				rc.failCount++
 				rc.connected = false
@@ -280,4 +331,18 @@ func (rc *RelayClient) heartbeatLoop() {
 			return
 		}
 	}
+}
+
+// errClientStopped signals that a heartbeat was abandoned because the client
+// is shutting down (not a real upstream failure).
+var errClientStopped = errors.New("relay client stopped")
+
+// heartbeatOnce performs a single lease-refresh registration.
+func (rc *RelayClient) heartbeatOnce() error {
+	rc.reqMu.Lock()
+	defer rc.reqMu.Unlock()
+	if rc.stopped {
+		return errClientStopped
+	}
+	return rc.register()
 }

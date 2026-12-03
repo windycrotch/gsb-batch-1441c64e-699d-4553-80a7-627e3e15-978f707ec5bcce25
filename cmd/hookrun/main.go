@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -146,6 +147,16 @@ func runServer() error {
 	// Init relay registry (if enabled)
 	if cfg.Server.IsRelayRegistryEnabled() {
 		registry := engine.NewTargetRegistry(cfg.Server.MaxRegistryEntries, cfg.Server.MaxRelayTTL)
+		// Persist the registry across restarts so both the target list and the
+		// lease anchors (last_seen) survive; a restart must not silently drop
+		// live targets or restart everyone's lease countdown.
+		statePath := cfg.Server.RelayRegistryStatePath
+		if statePath == "" {
+			statePath = filepath.Join(daemon.GetHookRunDir(), "relay_registry.json")
+		}
+		if err := registry.SetPersistence(statePath, log); err != nil {
+			log.Warn("Relay registry: cannot load persisted state from %s: %v", statePath, err)
+		}
 		eng.SetRegistry(registry)
 	}
 
@@ -187,6 +198,8 @@ func runServer() error {
 					}
 					eng.CloseRuleLoggers()
 					eng.UpdateConfigs(configMgr.Rules())
+					newCfg := configMgr.Global()
+					eng.UpdateRegistryLimits(newCfg.Server.MaxRegistryEntries, newCfg.Server.MaxRelayTTL)
 					log.Info("Reload successful, loaded %d rule(s)", configMgr.RuleCount())
 					_ = daemon.WriteStatus(configMgr.Global().Server.Port, configMgr.RuleCount(), startTime)
 					continue
@@ -242,6 +255,8 @@ func watchSignalFiles(srv *server.Server, eng *engine.Engine, relayClient *engin
 			} else {
 				eng.CloseRuleLoggers() // close old rule-level loggers
 				eng.UpdateConfigs(configMgr.Rules())
+				cfg := configMgr.Global()
+				eng.UpdateRegistryLimits(cfg.Server.MaxRegistryEntries, cfg.Server.MaxRelayTTL)
 				log.Info("Reload successful, loaded %d rule(s)", configMgr.RuleCount())
 			}
 			cfg := configMgr.Global()

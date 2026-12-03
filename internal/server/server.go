@@ -357,6 +357,11 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	// Update engine with new configs
 	s.engine.CloseRuleLoggers() // close old rule-level loggers
 	s.engine.UpdateConfigs(s.configMgr.Rules())
+	// Keep the live registry (entries + leases) and adopt any changed limits.
+	// Removing relay_registry_token from config does not clear registered
+	// targets; auth is denied separately while the token is empty.
+	cfg := s.configMgr.Global()
+	s.engine.UpdateRegistryLimits(cfg.Server.MaxRegistryEntries, cfg.Server.MaxRelayTTL)
 
 	s.logger.Info("Reload successful, loaded %d rule config(s)", s.configMgr.RuleCount())
 	writeJSON(w, http.StatusOK, map[string]interface{}{

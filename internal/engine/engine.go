@@ -182,11 +182,41 @@ func (e *Engine) Stop() {
 	}
 }
 
-// SetRegistry sets the target registry for dynamic relay discovery.
+// SetRegistry sets the target registry for dynamic relay discovery and starts
+// its periodic expiry sweep. Calling it again replaces the registry only when
+// none was set before; a hot reload must never silently discard registered
+// targets, so limits are updated in place instead (UpdateRegistryLimits).
 func (e *Engine) SetRegistry(reg *TargetRegistry) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.registry != nil {
+		// Already wired: keep the existing registry (and its leases) and
+		// adopt the new limits if they differ.
+		maxEntries, maxTTL := reg.Limits()
+		e.registry.SetLimits(maxEntries, maxTTL)
+		return
+	}
+
 	e.registry = reg
 	e.registryStop = make(chan struct{})
-	reg.StartCleanupLoop(30*time.Second, e.registryStop)
+	reg.StartCleanupLoop(registryCleanupInterval, e.registryStop)
+}
+
+// registryCleanupInterval bounds how long an expired entry can linger
+// physically; correctness (matching/listing) is enforced lazily on every
+// operation, so a longer interval only delays disk cleanup.
+const registryCleanupInterval = 15 * time.Second
+
+// UpdateRegistryLimits applies new capacity/TTL caps to the live registry
+// without clearing entries or resetting any lease anchor (hot-reload safe).
+func (e *Engine) UpdateRegistryLimits(maxEntries, maxTTL int) {
+	e.mu.RLock()
+	reg := e.registry
+	e.mu.RUnlock()
+	if reg != nil {
+		reg.SetLimits(maxEntries, maxTTL)
+	}
 }
 
 // Registry returns the target registry (nil when not enabled).

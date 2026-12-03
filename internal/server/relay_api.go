@@ -34,6 +34,10 @@ type targetResponse struct {
 	TTL       int      `json:"ttl"`
 	LastSeen  string   `json:"last_seen"`
 	ExpiresAt string   `json:"expires_at,omitempty"`
+	// ExpiresIn reports the remaining lease in whole seconds (0 for entries
+	// without a TTL). It lets clients and operators see how long a target
+	// stays matchable without recomputing from last_seen/expires_at.
+	ExpiresIn int `json:"expires_in,omitempty"`
 }
 
 // targetsResponse is the JSON response for GET /api/relay/targets.
@@ -88,6 +92,12 @@ func (s *Server) handleRelayRegister(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if req.TTL < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "'ttl' must be >= 0",
+			})
+			return
+		}
 
 		entry := engine.RegistryEntry{
 			URL:   req.URL,
@@ -109,10 +119,22 @@ func (s *Server) handleRelayRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		// Look up the effective (possibly capped) lease so the response
+		// reflects what was actually stored, not merely what was requested.
+		effectiveTTL := req.TTL
+		if stored, ok := registry.Get(req.URL); ok {
+			effectiveTTL = stored.TTL
+		}
+
+		resp := map[string]interface{}{
 			"status":        "registered",
 			"targets_count": registry.Count(),
-		})
+		}
+		if effectiveTTL > 0 {
+			resp["ttl"] = effectiveTTL
+			resp["expires_at"] = time.Now().Add(durationSeconds(effectiveTTL)).UTC().Format("2006-01-02T15:04:05Z")
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	case http.MethodDelete:
 		var req unregisterRequest
@@ -172,6 +194,7 @@ func (s *Server) handleRelayTargets(w http.ResponseWriter, r *http.Request) {
 
 	entries := registry.List()
 	targets := make([]targetResponse, 0, len(entries))
+	now := time.Now()
 	for _, e := range entries {
 		tr := targetResponse{
 			URL:      e.URL,
@@ -180,9 +203,12 @@ func (s *Server) handleRelayTargets(w http.ResponseWriter, r *http.Request) {
 			LastSeen: e.LastSeen.UTC().Format("2006-01-02T15:04:05Z"),
 		}
 		if e.TTL > 0 {
-			tr.ExpiresAt = e.LastSeen.Add(
-				durationSeconds(e.TTL),
-			).UTC().Format("2006-01-02T15:04:05Z")
+			expiresAt := e.LastSeen.Add(durationSeconds(e.TTL))
+			tr.ExpiresAt = expiresAt.UTC().Format("2006-01-02T15:04:05Z")
+			remaining := int(expiresAt.Sub(now).Seconds())
+			if remaining > 0 {
+				tr.ExpiresIn = remaining
+			}
 		}
 		targets = append(targets, tr)
 	}

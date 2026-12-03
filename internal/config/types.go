@@ -31,6 +31,9 @@ type ServerConfig struct {
 	MaxRelayTTL        int    `yaml:"max_relay_ttl,omitempty"`        // max TTL cap in seconds, 0 = unlimited
 	MaxRegistryEntries int    `yaml:"max_registry_entries,omitempty"` // registry pool capacity (default: 100)
 	RelayBlockPrivate  *bool  `yaml:"relay_block_private,omitempty"`  // strict relay SSRF policy: also block loopback/RFC1918/ULA (default: false)
+	// RelayRegistryStatePath is where the registry persists its entries across
+	// restarts. Empty means the default (~/.hookrun/relay_registry.json).
+	RelayRegistryStatePath string `yaml:"relay_registry_state_path,omitempty"`
 }
 
 // LogConfig holds logging settings.
