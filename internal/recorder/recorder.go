@@ -91,6 +91,29 @@ func NewAsciicastV3Recorder(path string) *AsciicastV3Recorder {
 	}
 }
 
+// Path returns the final recording path (after the temporary file is renamed).
+func (r *AsciicastV3Recorder) Path() string {
+	return r.path
+}
+
+// TmpPath returns the temporary path the recorder is currently writing to.
+func (r *AsciicastV3Recorder) TmpPath() string {
+	return r.tmpPath
+}
+
+// UsageBytes returns the current size in bytes of the temporary recording file
+// on disk. It accounts for data already flushed by the gzip writer.
+func (r *AsciicastV3Recorder) UsageBytes() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file != nil {
+		if info, err := r.file.Stat(); err == nil {
+			return info.Size()
+		}
+	}
+	return 0
+}
+
 func (r *AsciicastV3Recorder) WriteHeader(header *AsciicastV3Header) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

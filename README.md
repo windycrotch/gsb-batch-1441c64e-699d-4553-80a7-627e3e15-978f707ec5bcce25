@@ -163,6 +163,23 @@ Download from the [releases page](https://github.com/hectorm/cardea/releases). B
       show version and exit
 ```
 
+### Hot reload, health and metrics
+
+The `authorized_keys` file is watched for changes and reloaded automatically after a short debounce, so rule updates do not require a restart. A reload is all-or-nothing: if the file cannot be read or parsed without diagnostics (for example because a rewrite left it truncated or malformed), the previous usable rules remain in effect and the reload failure is recorded. On a successful reload, every established connection is revalidated immediately: connections that no longer satisfy the new rules are closed right away (a periodic revalidation ticker remains as a backstop), while connections still allowed are untouched.
+
+The health/metrics server (default `localhost:9222`, see `-health-listen`) exposes:
+
+- `GET /healthz`: liveness probe, returns `200 ok` while the process is running.
+- `GET /readyz`: readiness probe. Returns `200 ok` when the SSH listener is up and the most recent authorized keys reload succeeded; returns `503` with the reload error when the last reload failed (the data plane keeps serving the last good rules).
+- `GET /metrics`: Prometheus text exposition. Relevant reload and enforcement metrics include:
+  - `cardea_authorized_keys_reload_last_status` (`1` = last reload/initial load OK, `0` = last reload failed and previous rules were retained)
+  - `cardea_authorized_keys_reloads_total{result="success|failure"}`
+  - `cardea_authorized_keys_reload_last_success_timestamp_seconds` / `..._last_failure_timestamp_seconds`
+  - `cardea_authorized_keys_reload_last_error_info{error="...",problems="N"}`
+  - `cardea_connections_revoked_total` (established connections closed after rule revalidation)
+
+Recording cleanup enforces the configured retention and `recordings-max-disk-usage` quota. Sessions still recording write to `*.cast.gz.tmp` files that are registered as active: their current size is included in the quota accounting and they are never selected for deletion. Cleanup removes the oldest finished recordings (and stale temporary files from finished/crashed sessions) until the quota is met. If the directory is still over the limit after every deletable recording has been removed (typically because protected active sessions alone exceed it), this stays observable via `cardea_recordings_over_limit` (`1`), `cardea_recordings_cleanup_runs_total{result="over_limit"}`, `cardea_recordings_usage_bytes`, `cardea_recordings_active_bytes` and `cardea_recordings_active_sessions`.
+
 ### Authorized keys format
 
 Cardea uses a variation of the SSH authorized keys format to define access rules and options for each key.

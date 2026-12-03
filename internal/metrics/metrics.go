@@ -5,6 +5,8 @@ import (
 	"io"
 	"runtime"
 	"runtime/metrics"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,11 +15,90 @@ import (
 
 var startTime = time.Now()
 
+// ReloadState holds the observable outcome of the most recent authorized_keys
+// file reload. A reload that fails (unreadable file or parse diagnostic) keeps
+// the previously active rules and is recorded as a failure so operators can
+// distinguish a successful rollout from a rejected rewrite.
+type ReloadState struct {
+	mu             sync.RWMutex
+	lastSuccessAt  time.Time
+	lastFailureAt  time.Time
+	lastError      string
+	lastProblemCnt int
+
+	SuccessTotal atomic.Uint64
+	FailureTotal atomic.Uint64
+	// LastOK is 1 when the most recent reload (or the initial load) succeeded,
+	// and 0 when the most recent reload failed.
+	LastOK atomic.Int32
+}
+
+func NewReloadState() *ReloadState {
+	r := &ReloadState{}
+	// The initial file was loaded successfully while constructing the server.
+	r.LastOK.Store(1)
+	return r
+}
+
+func (r *ReloadState) RecordSuccess(problemCount int) {
+	r.SuccessTotal.Add(1)
+	r.LastOK.Store(1)
+	r.mu.Lock()
+	r.lastSuccessAt = time.Now()
+	r.lastError = ""
+	r.lastProblemCnt = problemCount
+	r.mu.Unlock()
+}
+
+func (r *ReloadState) RecordFailure(err error, problemCount int) {
+	r.FailureTotal.Add(1)
+	r.LastOK.Store(0)
+	r.mu.Lock()
+	r.lastFailureAt = time.Now()
+	r.lastProblemCnt = problemCount
+	if err != nil {
+		r.lastError = err.Error()
+	}
+	r.mu.Unlock()
+}
+
+// Status returns the last reload outcome and its details.
+func (r *ReloadState) Status() (lastOK bool, lastSuccessAt, lastFailureAt time.Time, lastError string, problemCount int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.LastOK.Load() == 1, r.lastSuccessAt, r.lastFailureAt, r.lastError, r.lastProblemCnt
+}
+
+// EscapeLabelValue escapes a string for use as a Prometheus text-format label
+// value.
+func EscapeLabelValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 type Metrics struct {
 	NodeID                              string
 	ConnectionsActive                   atomic.Int64
 	ConnectionsTotal                    atomic.Uint64
 	ConnectionRejectionsTotal           atomic.Uint64
+	ConnectionsRevokedTotal             atomic.Uint64
 	SessionsActive                      atomic.Int64
 	SessionsTotal                       atomic.Uint64
 	SessionRejectionsTotal              atomic.Uint64
@@ -47,10 +128,25 @@ type Metrics struct {
 	BackendErrorsUnknownHostTotal       atomic.Uint64
 	BackendErrorsMismatchedHostkeyTotal atomic.Uint64
 	BackendErrorsOtherTotal             atomic.Uint64
+
+	AuthKeysReload *ReloadState
+
+	RecordingsActiveSessions            atomic.Int64
+	RecordingsActiveBytes               atomic.Int64
+	RecordingsUsageBytes                atomic.Int64
+	RecordingsLimitBytes                atomic.Int64
+	RecordingsOverLimit                 atomic.Int32
+	RecordingsCleanupDeletedTotal       atomic.Uint64
+	RecordingsCleanupRunsCleanTotal     atomic.Uint64
+	RecordingsCleanupRunsOverLimitTotal atomic.Uint64
+	RecordingsCleanupRunsErrorTotal     atomic.Uint64
+	RecordingsCleanupLastRunTimestamp   atomic.Int64
 }
 
 func NewMetrics() *Metrics {
-	return &Metrics{}
+	return &Metrics{
+		AuthKeysReload: NewReloadState(),
+	}
 }
 
 type errWriter struct {
@@ -198,6 +294,10 @@ func (m *Metrics) writeCardeaMetrics(ew *errWriter) {
 	ew.printf("# HELP cardea_connection_rejections_total Total number of connections rejected because the connection limit was reached.\n")
 	ew.printf("cardea_connection_rejections_total %d\n", m.ConnectionRejectionsTotal.Load())
 
+	ew.printf("# TYPE cardea_connections_revoked_total counter\n")
+	ew.printf("# HELP cardea_connections_revoked_total Total number of established connections closed because they no longer satisfy the authorized keys rules after a reload or periodic revalidation.\n")
+	ew.printf("cardea_connections_revoked_total %d\n", m.ConnectionsRevokedTotal.Load())
+
 	ew.printf("# TYPE cardea_sessions_active gauge\n")
 	ew.printf("# HELP cardea_sessions_active Current number of active sessions.\n")
 	ew.printf("cardea_sessions_active %d\n", m.SessionsActive.Load())
@@ -268,6 +368,39 @@ func (m *Metrics) writeCardeaMetrics(ew *errWriter) {
 	ew.printf("cardea_auth_failures_total{reason=\"denied_backend\"} %d\n", m.AuthFailuresDeniedBackendTotal.Load())
 	ew.printf("cardea_auth_failures_total{reason=\"invalid_backend\"} %d\n", m.AuthFailuresInvalidBackendTotal.Load())
 
+	if m.AuthKeysReload != nil {
+		_, lastSuccessAt, lastFailureAt, lastError, problemCount := m.AuthKeysReload.Status()
+
+		ew.printf("# TYPE cardea_authorized_keys_reloads_total counter\n")
+		ew.printf("# HELP cardea_authorized_keys_reloads_total Total number of authorized keys file reload attempts by result.\n")
+		ew.printf("cardea_authorized_keys_reloads_total{result=\"success\"} %d\n", m.AuthKeysReload.SuccessTotal.Load())
+		ew.printf("cardea_authorized_keys_reloads_total{result=\"failure\"} %d\n", m.AuthKeysReload.FailureTotal.Load())
+
+		ew.printf("# TYPE cardea_authorized_keys_reload_last_status gauge\n")
+		ew.printf("# HELP cardea_authorized_keys_reload_last_status 1 if the most recent authorized keys reload succeeded (or the initial load is active), 0 if it failed and the previous rules were retained.\n")
+		ew.printf("cardea_authorized_keys_reload_last_status %d\n", m.AuthKeysReload.LastOK.Load())
+
+		ew.printf("# TYPE cardea_authorized_keys_reload_last_success_timestamp_seconds gauge\n")
+		ew.printf("# HELP cardea_authorized_keys_reload_last_success_timestamp_seconds Unix timestamp of the last successful authorized keys reload.\n")
+		if !lastSuccessAt.IsZero() {
+			ew.printf("cardea_authorized_keys_reload_last_success_timestamp_seconds %g\n", float64(lastSuccessAt.UnixNano())/1e9)
+		} else {
+			ew.printf("cardea_authorized_keys_reload_last_success_timestamp_seconds 0\n")
+		}
+
+		ew.printf("# TYPE cardea_authorized_keys_reload_last_failure_timestamp_seconds gauge\n")
+		ew.printf("# HELP cardea_authorized_keys_reload_last_failure_timestamp_seconds Unix timestamp of the last failed authorized keys reload.\n")
+		if !lastFailureAt.IsZero() {
+			ew.printf("cardea_authorized_keys_reload_last_failure_timestamp_seconds %g\n", float64(lastFailureAt.UnixNano())/1e9)
+		} else {
+			ew.printf("cardea_authorized_keys_reload_last_failure_timestamp_seconds 0\n")
+		}
+
+		ew.printf("# TYPE cardea_authorized_keys_reload_last_error_info gauge\n")
+		ew.printf("# HELP cardea_authorized_keys_reload_last_error_info Contains the error and number of parse problems of the last failed reload (empty error after a successful reload).\n")
+		ew.printf("cardea_authorized_keys_reload_last_error_info{error=\"%s\",problems=\"%d\"} 1\n", EscapeLabelValue(lastError), problemCount)
+	}
+
 	ew.printf("# TYPE cardea_rate_limit_rejections_total counter\n")
 	ew.printf("# HELP cardea_rate_limit_rejections_total Total number of rate limit rejections.\n")
 	ew.printf("cardea_rate_limit_rejections_total %d\n", m.RateLimitRejectionsTotal.Load())
@@ -280,4 +413,42 @@ func (m *Metrics) writeCardeaMetrics(ew *errWriter) {
 	ew.printf("cardea_backend_errors_total{reason=\"unknown_host\"} %d\n", m.BackendErrorsUnknownHostTotal.Load())
 	ew.printf("cardea_backend_errors_total{reason=\"mismatched_hostkey\"} %d\n", m.BackendErrorsMismatchedHostkeyTotal.Load())
 	ew.printf("cardea_backend_errors_total{reason=\"other\"} %d\n", m.BackendErrorsOtherTotal.Load())
+
+	ew.printf("# TYPE cardea_recordings_active_sessions gauge\n")
+	ew.printf("# HELP cardea_recordings_active_sessions Current number of recording sessions whose files are still being written.\n")
+	ew.printf("cardea_recordings_active_sessions %d\n", m.RecordingsActiveSessions.Load())
+
+	ew.printf("# TYPE cardea_recordings_active_bytes gauge\n")
+	ew.printf("# HELP cardea_recordings_active_bytes Number of bytes currently occupied by recording files that are still being written (included in the quota accounting and never deleted by cleanup).\n")
+	ew.printf("cardea_recordings_active_bytes %d\n", m.RecordingsActiveBytes.Load())
+
+	ew.printf("# TYPE cardea_recordings_usage_bytes gauge\n")
+	ew.printf("# HELP cardea_recordings_usage_bytes Total accounted size of the recordings directory at the last cleanup scan, including active session files.\n")
+	ew.printf("cardea_recordings_usage_bytes %d\n", m.RecordingsUsageBytes.Load())
+
+	ew.printf("# TYPE cardea_recordings_limit_bytes gauge\n")
+	ew.printf("# HELP cardea_recordings_limit_bytes Configured fixed-size recording quota in bytes; 0 when a percentage quota or no byte quota is configured.\n")
+	ew.printf("cardea_recordings_limit_bytes %d\n", m.RecordingsLimitBytes.Load())
+
+	ew.printf("# TYPE cardea_recordings_over_limit gauge\n")
+	ew.printf("# HELP cardea_recordings_over_limit 1 if the last cleanup left the recordings directory above the configured quota (typically because active recordings cannot be deleted), 0 otherwise.\n")
+	ew.printf("cardea_recordings_over_limit %d\n", m.RecordingsOverLimit.Load())
+
+	ew.printf("# TYPE cardea_recordings_cleanup_deleted_total counter\n")
+	ew.printf("# HELP cardea_recordings_cleanup_deleted_total Total number of recording files removed by cleanup.\n")
+	ew.printf("cardea_recordings_cleanup_deleted_total %d\n", m.RecordingsCleanupDeletedTotal.Load())
+
+	ew.printf("# TYPE cardea_recordings_cleanup_runs_total counter\n")
+	ew.printf("# HELP cardea_recordings_cleanup_runs_total Total number of recording cleanup runs by result.\n")
+	ew.printf("cardea_recordings_cleanup_runs_total{result=\"clean\"} %d\n", m.RecordingsCleanupRunsCleanTotal.Load())
+	ew.printf("cardea_recordings_cleanup_runs_total{result=\"over_limit\"} %d\n", m.RecordingsCleanupRunsOverLimitTotal.Load())
+	ew.printf("cardea_recordings_cleanup_runs_total{result=\"error\"} %d\n", m.RecordingsCleanupRunsErrorTotal.Load())
+
+	ew.printf("# TYPE cardea_recordings_cleanup_last_run_timestamp_seconds gauge\n")
+	ew.printf("# HELP cardea_recordings_cleanup_last_run_timestamp_seconds Unix timestamp of the last recording cleanup run.\n")
+	if ts := m.RecordingsCleanupLastRunTimestamp.Load(); ts > 0 {
+		ew.printf("cardea_recordings_cleanup_last_run_timestamp_seconds %d\n", ts)
+	} else {
+		ew.printf("cardea_recordings_cleanup_last_run_timestamp_seconds 0\n")
+	}
 }

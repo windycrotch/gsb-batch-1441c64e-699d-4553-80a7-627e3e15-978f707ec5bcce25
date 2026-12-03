@@ -70,6 +70,9 @@ type Server struct {
 	rateLimit            *ratelimit.RateLimit
 	recordingsMaxPercent float64
 	recordingsMaxBytes   int64
+	recorderRegistry     *recorder.ActiveRegistry
+	diskCleanupInterval  time.Duration
+	diskCleanupMu        sync.Mutex
 	metrics              *metrics.Metrics
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -119,9 +122,10 @@ type Option func(*Server) error
 func NewServer(cfg *config.Config, opts ...Option) (*Server, error) {
 	cfgCopy := *cfg
 	srv := &Server{
-		config:  &cfgCopy,
-		metrics: metrics.NewMetrics(),
-		done:    make(chan struct{}),
+		config:           &cfgCopy,
+		metrics:          metrics.NewMetrics(),
+		recorderRegistry: recorder.NewActiveRegistry(),
+		done:             make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -273,6 +277,16 @@ func WithHostKeysDB(hostKeysDB *hostKeysDB) Option {
 func WithRateLimit(rateLimit *ratelimit.RateLimit) Option {
 	return func(srv *Server) error {
 		srv.rateLimit = rateLimit
+		return nil
+	}
+}
+
+// WithDiskCleanupInterval overrides the periodic recording cleanup interval.
+// A non-positive value keeps the default randomized 1-2 hour interval. It is
+// intended for tests and operational tuning.
+func WithDiskCleanupInterval(interval time.Duration) Option {
+	return func(srv *Server) error {
+		srv.diskCleanupInterval = interval
 		return nil
 	}
 }
@@ -626,6 +640,13 @@ func (srv *Server) handleSession(
 			fmt.Sprintf("%s-%s_%d%s.cast.gz", now.Format("150405"), authConn.sessionID, sessionSeq, nodeSuffix),
 		)
 		asciicastRec = recorder.NewAsciicastV3Recorder(path)
+		srv.recorderRegistry.Register(asciicastRec)
+		srv.metrics.RecordingsActiveSessions.Add(1)
+		defer func() {
+			_ = asciicastRec.Close()
+			srv.recorderRegistry.Unregister(asciicastRec)
+			srv.metrics.RecordingsActiveSessions.Add(-1)
+		}()
 		asciicastHeader = recorder.NewAsciicastV3Header(fmt.Sprintf(
 			"Connection to %q from %q",
 			backendConn.RemoteAddr(),
@@ -641,7 +662,6 @@ func (srv *Server) handleSession(
 			Fingerprint:   authConn.pubKeyFingerprint,
 			Comment:       authConn.pubKeyOpts.Comment,
 		}
-		defer func() { _ = asciicastRec.Close() }()
 	}
 
 	for _, env := range authConn.pubKeyOpts.Environments {
@@ -1554,6 +1574,7 @@ func (srv *Server) revalidateActiveConnections() {
 		}
 
 		if _, loaded := srv.connMap.LoadAndDelete(key); loaded {
+			srv.metrics.ConnectionsRevokedTotal.Add(1)
 			slog.Info("closing connection, no longer authorized",
 				"reason", string(decision.denyReason),
 				"backend", authConn.user,
@@ -1790,16 +1811,11 @@ func (srv *Server) fileWatcher() {
 					t = time.AfterFunc(math.MaxInt64, func() {
 						switch file {
 						case authorizedKeysFile:
-							authKeysDB, err := srv.newAuthorizedKeysDB(file)
-							if err != nil {
-								slog.Error("error reloading authorized keys file", "error", err)
-							} else {
-								srv.authKeysMu.Lock()
-								srv.authKeysDB = authKeysDB
-								srv.authKeysMu.Unlock()
-								srv.revalidateActiveConnections()
-								slog.Debug("reloaded authorized keys file", "file", file)
-							}
+							// reloadAuthorizedKeysFile records success/failure
+							// in metrics/health state, keeps the previous DB on
+							// failure, and revalidates active connections on
+							// success.
+							_ = srv.reloadAuthorizedKeysFile(file)
 						case knownHostsFile:
 							hostKeysDB, err := srv.newHostKeysDB(file)
 							if err != nil {
@@ -1840,22 +1856,54 @@ func (srv *Server) fileWatcher() {
 	}()
 }
 
+type recordingFile struct {
+	path    string
+	size    int64
+	modTime time.Time
+	active  bool
+}
+
+// diskCleanup serializes cleanup runs and records the outcome in metrics. The
+// return values mirror diskCleanupOnce: ok is false when the configured quota
+// could not be met after removing every deletable recording (for example when
+// only protected active sessions remain above the limit), and deleted reports
+// whether at least one file was removed.
 func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
-	if err := os.MkdirAll(srv.config.RecordingsDir, 0700); err != nil {
+	srv.diskCleanupMu.Lock()
+	defer srv.diskCleanupMu.Unlock()
+
+	ok, deleted, err = srv.diskCleanupOnce()
+
+	srv.metrics.RecordingsCleanupLastRunTimestamp.Store(time.Now().Unix())
+	switch {
+	case err != nil:
+		srv.metrics.RecordingsCleanupRunsErrorTotal.Add(1)
+	case !ok:
+		srv.metrics.RecordingsCleanupRunsOverLimitTotal.Add(1)
+		srv.metrics.RecordingsOverLimit.Store(1)
+	default:
+		srv.metrics.RecordingsCleanupRunsCleanTotal.Add(1)
+		srv.metrics.RecordingsOverLimit.Store(0)
+	}
+	return ok, deleted, err
+}
+
+func (srv *Server) diskCleanupOnce() (ok bool, deleted bool, err error) {
+	if err = os.MkdirAll(srv.config.RecordingsDir, 0700); err != nil {
 		return false, false, err
 	}
 
-	type recording struct {
-		path    string
-		size    int64
-		modTime time.Time
-	}
-	var files []recording
+	// Files belonging to sessions still recording must never be deleted. The
+	// snapshot also carries their live on-disk size, which is more accurate
+	// than the directory-entry metadata of a file being written concurrently.
+	activeFiles := srv.recorderRegistry.ActiveSnapshot()
+
+	var files []recordingFile
 	var dirs []string
 
-	err = filepath.WalkDir(srv.config.RecordingsDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = filepath.WalkDir(srv.config.RecordingsDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.IsDir() {
 			dirs = append(dirs, path)
@@ -1872,18 +1920,34 @@ func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
 				return nil
 			}
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
-		files = append(files, recording{path: path, size: info.Size(), modTime: info.ModTime()})
+		cleanPath := filepath.Clean(path)
+		size := info.Size()
+		_, active := activeFiles[cleanPath]
+		if active {
+			// Prefer the live size from the open recorder handle; never let a
+			// stale directory entry make an active session invisible to the
+			// quota accounting.
+			if liveSize := activeFiles[cleanPath]; liveSize > size {
+				size = liveSize
+			}
+		}
+		files = append(files, recordingFile{
+			path:    path,
+			size:    size,
+			modTime: info.ModTime(),
+			active:  active,
+		})
 		return nil
 	})
 	if err != nil {
 		return false, false, err
 	}
 
-	// Prune empty directories
+	// Prune empty directories after removals.
 	defer func() {
 		if !deleted {
 			return
@@ -1893,50 +1957,78 @@ func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
 		}
 	}()
 
-	slices.SortFunc(files, func(a, b recording) int {
+	slices.SortFunc(files, func(a, b recordingFile) int {
 		return a.modTime.Compare(b.modTime)
 	})
 
-	// Remove files older than the configured retention time
+	accountedBytes := func(list []recordingFile) int64 {
+		var total int64
+		for _, file := range list {
+			total += file.size
+		}
+		return total
+	}
+
+	// Reconcile active-session observability with the recorder registry. The
+	// active files' current sizes are part of the accounted total below, so
+	// sessions still writing count toward the quota.
+	srv.metrics.RecordingsActiveSessions.Store(int64(srv.recorderRegistry.ActiveCount()))
+	srv.metrics.RecordingsActiveBytes.Store(srv.recorderRegistry.ActiveUsageBytes())
+	srv.metrics.RecordingsLimitBytes.Store(srv.recordingsMaxBytes)
+	srv.metrics.RecordingsUsageBytes.Store(accountedBytes(files))
+
+	removeRecording := func(file recordingFile) bool {
+		if file.active {
+			slog.Debug("skipping active recording, it is still being written", "file", filepath.Base(file.path))
+			return false
+		}
+		if removeErr := os.Remove(file.path); removeErr != nil && !os.IsNotExist(removeErr) {
+			slog.Error("failed to remove recording", "file", file.path, "error", removeErr)
+			return false
+		}
+		deleted = true
+		srv.metrics.RecordingsCleanupDeletedTotal.Add(1)
+		slog.Debug("removed recording", "file", filepath.Base(file.path))
+		return true
+	}
+
+	// Remove files older than the configured retention time. Active recordings
+	// are protected regardless of age.
 	if srv.config.RecordingsRetentionTime > 0 {
 		cutoffTime := time.Now().Add(-srv.config.RecordingsRetentionTime)
 		remaining := files[:0]
 		for _, file := range files {
-			if file.modTime.Before(cutoffTime) {
-				if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
-					slog.Error("failed to remove recording", "file", file.path, "error", err)
-					remaining = append(remaining, file)
-					continue
-				}
-				deleted = true
-				slog.Debug("removed recording", "file", filepath.Base(file.path), "age", time.Since(file.modTime))
+			if file.active || !file.modTime.Before(cutoffTime) {
+				remaining = append(remaining, file)
+				continue
+			}
+			if removeRecording(file) {
+				slog.Debug("removed expired recording", "file", filepath.Base(file.path), "age", time.Since(file.modTime))
 			} else {
 				remaining = append(remaining, file)
 			}
 		}
 		files = remaining
+		srv.metrics.RecordingsUsageBytes.Store(accountedBytes(files))
 	}
 
-	// Remove oldest files until disk usage is below the threshold
+	// Remove oldest files until filesystem disk usage is below the threshold.
 	if srv.recordingsMaxPercent > 0 {
-		usage, err := disk.GetDiskUsage(srv.config.RecordingsDir)
-		if err != nil {
-			return false, deleted, err
+		usage, usageErr := disk.GetDiskUsage(srv.config.RecordingsDir)
+		if usageErr != nil {
+			return false, deleted, usageErr
 		}
 		if usage > srv.recordingsMaxPercent {
 			slog.Warn("disk usage above threshold, cleaning up oldest recordings",
 				"usage", fmt.Sprintf("%.1f%%", usage),
 				"threshold", fmt.Sprintf("%.1f%%", srv.recordingsMaxPercent))
 			for _, file := range files {
-				if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
-					slog.Error("failed to remove recording", "file", file.path, "error", err)
+				if !removeRecording(file) {
 					continue
 				}
-				deleted = true
-				slog.Debug("removed recording", "file", filepath.Base(file.path))
-				usage, err = disk.GetDiskUsage(srv.config.RecordingsDir)
-				if err != nil {
-					return false, deleted, err
+				usage, usageErr = disk.GetDiskUsage(srv.config.RecordingsDir)
+				if usageErr != nil {
+					return false, deleted, usageErr
 				}
 				if usage <= srv.recordingsMaxPercent {
 					slog.Info("disk usage back below threshold",
@@ -1945,34 +2037,46 @@ func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
 					return true, deleted, nil
 				}
 			}
+			slog.Warn("disk usage remains above threshold after cleanup",
+				"usage", fmt.Sprintf("%.1f%%", usage),
+				"threshold", fmt.Sprintf("%.1f%%", srv.recordingsMaxPercent))
 			return false, deleted, nil
 		}
+		return true, deleted, nil
 	}
 
-	// Remove oldest files until total size is below the threshold
+	// Remove oldest files until the accounted size (including active sessions
+	// and their in-progress files) is below the fixed byte threshold.
 	if srv.recordingsMaxBytes > 0 {
-		var total int64
-		for _, file := range files {
-			total += file.size
-		}
+		total := accountedBytes(files)
 		if total > srv.recordingsMaxBytes {
 			slog.Warn("recordings size above threshold, cleaning up oldest recordings",
 				"size", bytesize.Format(total),
-				"threshold", bytesize.Format(srv.recordingsMaxBytes))
+				"threshold", bytesize.Format(srv.recordingsMaxBytes),
+				"active_bytes", bytesize.Format(srv.recorderRegistry.ActiveUsageBytes()))
 			for _, file := range files {
-				if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
-					slog.Error("failed to remove recording", "file", file.path, "error", err)
+				if file.active {
+					// Active sessions are counted in the total but can never be
+					// deleted while they are being written.
 					continue
 				}
-				deleted = true
-				slog.Debug("removed recording", "file", filepath.Base(file.path))
-				if total -= file.size; total <= srv.recordingsMaxBytes {
+				if !removeRecording(file) {
+					continue
+				}
+				total -= file.size
+				if total <= srv.recordingsMaxBytes {
 					slog.Info("recordings size back below threshold",
 						"size", bytesize.Format(total),
 						"threshold", bytesize.Format(srv.recordingsMaxBytes))
+					srv.metrics.RecordingsUsageBytes.Store(total)
 					return true, deleted, nil
 				}
 			}
+			srv.metrics.RecordingsUsageBytes.Store(total)
+			slog.Warn("recordings size remains above threshold after cleanup",
+				"size", bytesize.Format(total),
+				"threshold", bytesize.Format(srv.recordingsMaxBytes),
+				"active_bytes", bytesize.Format(srv.recorderRegistry.ActiveUsageBytes()))
 			return false, deleted, nil
 		}
 	}
@@ -1987,7 +2091,11 @@ func (srv *Server) diskCleanupWorker() {
 	}
 
 	go func() {
-		timer := time.NewTimer(time.Hour + rand.N(time.Hour)) // #nosec G404
+		interval := srv.diskCleanupInterval
+		if interval <= 0 {
+			interval = time.Hour + rand.N(time.Hour) // #nosec G404
+		}
+		timer := time.NewTimer(interval)
 		defer timer.Stop()
 
 		for {
@@ -1996,7 +2104,11 @@ func (srv *Server) diskCleanupWorker() {
 				if _, _, err := srv.diskCleanup(); err != nil {
 					slog.Error("disk cleanup failed", "error", err)
 				}
-				timer.Reset(time.Hour + rand.N(time.Hour)) // #nosec G404
+				if srv.diskCleanupInterval > 0 {
+					timer.Reset(srv.diskCleanupInterval)
+				} else {
+					timer.Reset(time.Hour + rand.N(time.Hour)) // #nosec G404
+				}
 			case <-srv.ctx.Done():
 				return
 			}

@@ -105,6 +105,19 @@ func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("not ready\n"))
 		return
 	}
+	// A failed authorized_keys reload does not stop the data plane (the last
+	// usable rules remain active), but it is a degraded configuration state
+	// that operators and orchestrators must be able to detect via /readyz.
+	if s.metrics != nil && s.metrics.AuthKeysReload != nil && s.metrics.AuthKeysReload.LastOK.Load() == 0 {
+		_, _, lastFailureAt, lastError, problemCount := s.metrics.AuthKeysReload.Status()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if lastError == "" {
+			lastError = fmt.Sprintf("%d parse problem(s)", problemCount)
+		}
+		_, _ = fmt.Fprintf(w, "not ready: authorized keys reload failed at %s: %s\n",
+			lastFailureAt.UTC().Format(time.RFC3339), lastError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
 }
