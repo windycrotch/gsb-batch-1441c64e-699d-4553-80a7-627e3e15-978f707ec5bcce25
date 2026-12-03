@@ -653,8 +653,12 @@ func (d *QueryData) streamLeafListItem(ctx context.Context, items ...interface{}
 			log.Printf("[TRACE] streamListItem RowsRemaining zero, send nil row %s", d.Connection.Name)
 			d.queryStatus.StreamingComplete = true
 			// if this is the first time we have received a zero rows remaining, stream an empty row
-			// to indicate downstream that we are done
-			d.rowDataChan <- nil
+			// to indicate downstream that we are done. Use a context-aware send: when the scan has
+			// been cancelled the reader may already have stopped draining this channel.
+			select {
+			case d.rowDataChan <- nil:
+			case <-ctx.Done():
+			}
 			// we are done - give memory back to OS at once
 			debug.FreeOSMemory()
 			return
@@ -685,7 +689,15 @@ func (d *QueryData) streamLeafListItem(ctx context.Context, items ...interface{}
 		// (it only fails for duplicate hydrate func values)
 		_ = rd.set(d.Table.List.namedHydrate.Name, item)
 
-		d.rowDataChan <- rd
+		// Context-aware send: once the scan is cancelled the row builder may have
+		// stopped reading, and a bare send here would leak the list goroutine
+		// (and delay fetchComplete) until the channel buffer drained.
+		select {
+		case d.rowDataChan <- rd:
+		case <-ctx.Done():
+			log.Printf("[INFO] streamLeafListItem dropping item %v because the scan context was cancelled (%s)", item, d.connectionCallId)
+			return
+		}
 	}
 }
 
@@ -888,7 +900,10 @@ func (d *QueryData) buildRowAsync(ctx context.Context, rowData *rowData, rowChan
 		}()
 		if rowData == nil {
 			log.Printf("[INFO] buildRowAsync nil rowData - streaming nil row (%s)", d.connectionCallId)
-			rowChan <- nil
+			select {
+			case rowChan <- nil:
+			case <-ctx.Done():
+			}
 			return
 		}
 
@@ -909,7 +924,14 @@ func (d *QueryData) buildRowAsync(ctx context.Context, rowData *rowData, rowChan
 				prevRowWg.Wait()
 			}
 
-			rowChan <- row
+			// Do not block on rowChan once the scan is cancelled and the
+			// streaming side has stopped reading: the deferred wg/semaphore
+			// releases below still run, and orderingWg is closed here.
+			select {
+			case rowChan <- row:
+			case <-ctx.Done():
+				log.Printf("[INFO] buildRowAsync dropping a built row because the scan context was cancelled (%s)", d.connectionCallId)
+			}
 			// close our own wait group
 			rowData.orderingWg.Done()
 		}

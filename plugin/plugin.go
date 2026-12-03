@@ -149,6 +149,12 @@ type Plugin struct {
 	callIdLookup    map[string]struct{}
 	callIdLookupMut sync.RWMutex
 
+	// active scans per connection, keyed by connection name. Each entry is a
+	// running executeForConnection scan with its context cancel func; used by
+	// ClearConnectionCache to cancel and wait for in-progress scans.
+	activeScans     map[string]map[*activeScan]struct{}
+	activeScansLock sync.Mutex
+
 	// map of hydrate function name to columns it provides
 	hydrateConfigMap map[string]*HydrateConfig
 }
@@ -218,6 +224,7 @@ func (p *Plugin) initialise(logger hclog.Logger) {
 	p.tempDir = path.Join(os.TempDir(), p.Name)
 
 	p.callIdLookup = make(map[string]struct{})
+	p.activeScans = make(map[string]map[*activeScan]struct{})
 }
 
 func (p *Plugin) logMemoryLimit() {
@@ -287,13 +294,24 @@ func (p *Plugin) ensureConnectionCache(connectionName string) (*connectionmanage
 }
 
 // ClearConnectionCache clears the connection cache for the given connection.
+//
+// Any scan currently running for the connection is cancelled first and waited
+// for, so the clear cannot race a scan that is still fetching items or building
+// rows: when this returns there is no in-progress scan for the connection and
+// the cache is empty, so a rescan reads freshly produced data instead of rows
+// from before the clear.
 func (p *Plugin) ClearConnectionCache(ctx context.Context, connectionName string) error {
-	p.connectionCacheMapLock.Lock()
-	defer p.connectionCacheMapLock.Unlock()
-
 	log.Printf("[INFO] ClearConnectionCache, connection: '%s'", connectionName)
+
+	// Stop and wait for in-progress scans before touching the cache. A scan
+	// that kept running after the clear could write pre-clear entries back into
+	// the connection cache or keep streaming stale rows.
+	p.cancelConnectionScans(ctx, connectionName)
+
+	p.connectionCacheMapLock.Lock()
 	// get the connection cache for this connection
 	connectionCache, ok := p.connectionCacheMap[connectionName]
+	p.connectionCacheMapLock.Unlock()
 	if !ok {
 		// connection cache is lazily created when creating query data so may not exist
 		log.Printf("[INFO] no connection cache found for connection '%s' - possibly no queries have been run for this connection", connectionName)
@@ -396,14 +414,23 @@ func (p *Plugin) executeForConnection(streamContext context.Context, req *proto.
 	// NOTE: write this back to the executeData so it is passed into QueryData
 	executeData.CacheEnabled = cacheEnabled
 
-	//  if cache NOT disabled, create a fresh context for this scan
-	ctx := streamContext
-	var cancel context.CancelFunc
-	if cacheEnabled {
-		// get a fresh context which includes telemetry data and logger
-		ctx, cancel = context.WithCancel(context.Background())
-		defer cancel()
-	}
+	// Derive the scan context from the stream context so that caller
+	// cancellation and stream end propagate through the cache Get, the
+	// list/get fetch, concurrent row building and row streaming. The extra
+	// cancel is registered with the plugin's scan registry so
+	// ClearConnectionCache can stop a scan even when its stream is still alive.
+	//
+	// Historically the cache-enabled path replaced the stream context with
+	// context.WithCancel(context.Background()), detaching the scan from caller
+	// cancellation: a cancelled caller left the fetch and row builders running
+	// and the scan only wound down indirectly through the cache subscriber
+	// machinery (or not at all while blocked in a list call).
+	ctx, cancel := context.WithCancel(streamContext)
+	defer cancel()
+	activeScan := p.registerActiveScan(connectionName, cancel)
+	defer p.unregisterActiveScan(connectionName, activeScan)
+
+	// add telemetry data and logger to the context
 	ctx = p.buildExecuteContext(ctx, req, logger)
 
 	logging.LogTime("Start execute")

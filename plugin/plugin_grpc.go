@@ -193,6 +193,13 @@ func (p *Plugin) getSchema(connectionName string) (*grpc.PluginSchema, error) {
 // This is the handler function for the execute GRPC function.
 func (p *Plugin) execute(req *proto.ExecuteRequest, stream row_stream.Sender) (err error) {
 	ctx := stream.Context()
+	// scanRootCtx is cancelled when the stream context ends (the caller
+	// cancelled or the stream was closed) or when the forwarding loop detects a
+	// dead stream. Every per-connection scan derives its context from it, so a
+	// cancellation stops fetching and row building across the whole Execute.
+	scanRootCtx, cancelScans := context.WithCancel(ctx)
+	defer cancelScans()
+
 	// add CallId to logs for the execute call
 	logger := p.Logger.Named(req.CallId)
 	log.SetOutput(logger.StandardWriter(&hclog.StandardLoggerOptions{InferLevels: true}))
@@ -263,7 +270,7 @@ func (p *Plugin) execute(req *proto.ExecuteRequest, stream row_stream.Sender) (e
 			log.Printf("[TRACE] acquired sem")
 
 			// execute the scan for this connection
-			if err := p.executeForConnection(ctx, req, c, outputChan, logger); err != nil {
+			if err := p.executeForConnection(scanRootCtx, req, c, outputChan, logger); err != nil {
 				log.Printf("[WARN] executeForConnection %s returned error %s, writing to CHAN", c, err.Error())
 				errorChan <- err
 			}
@@ -283,6 +290,9 @@ func (p *Plugin) execute(req *proto.ExecuteRequest, stream row_stream.Sender) (e
 	}()
 
 	complete := false
+	// streamDead is set once Send fails or the stream context is done; after
+	// that rows are drained from outputChan but never written to the stream.
+	streamDead := false
 	for !complete {
 		select {
 		case row := <-outputChan:
@@ -295,7 +305,18 @@ func (p *Plugin) execute(req *proto.ExecuteRequest, stream row_stream.Sender) (e
 				complete = true
 				break
 			}
+			// The caller cancelled or the stream ended: stop writing rows to the
+			// closed stream. Keep draining outputChan so the connection goroutines
+			// can finish and release their resources; their scans are cancelled
+			// via scanRootCtx and unwind on their own.
+			if streamDead || scanRootCtx.Err() != nil {
+				continue
+			}
 			if err := stream.Send(row); err != nil {
+				streamDead = true
+				// The stream is unusable, so stop the scans feeding it instead of
+				// letting fetch/build keep running for a dead consumer.
+				cancelScans()
 				// ignore context cancellation - they will get picked up further downstream
 				if !error_helpers.IsContextCancelledError(err) {
 					errors = append(errors, grpc.HandleGrpcError(err, p.Name, "stream.Send"))
