@@ -70,6 +70,16 @@ ON keystore (user_id, p_key, status);
 CREATE INDEX IF NOT EXISTS keystore_user_pkey_skey_status_idx
 ON keystore (user_id, p_key, s_key, status);
 
+-- At most one active record per token key for a user: guarantees that a
+-- refresh token can only ever be redeemed into a single session.
+CREATE UNIQUE INDEX IF NOT EXISTS keystore_user_pkey_active_uidx
+ON keystore (user_id, p_key)
+WHERE status = TRUE;
+
+CREATE UNIQUE INDEX IF NOT EXISTS keystore_user_skey_active_uidx
+ON keystore (user_id, s_key)
+WHERE status = TRUE;
+
 -- Messages Table
 CREATE TABLE messages (
 	id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
