@@ -6,14 +6,23 @@ import (
 	"time"
 )
 
+// SetUnlocked is the shard-lock-free variant of Set used inside MULTI/EXEC,
+// where the caller already holds every shard lock via LockAll. It journals the
+// same absolute-expiration record (SET PXAT) as the regular Set path so
+// transactional writes survive rewrite and restart with their TTL intact.
 func (s *Store) SetUnlocked(key string, value interface{}, expiry *time.Time) error {
+	if s.isStopped() {
+		return ErrStoreStopped
+	}
 	shard := s.getShard(key)
-	shard.data[key] = &Entry{
+	ts := s.stampTS()
+	entry := &Entry{
 		Value:     value,
 		ExpiresAt: expiry,
+		UpdatedAt: ts,
 	}
-	s.logAOF([]string{"SET", key, fmt.Sprintf("%v", value)})
-	return nil
+	s.mergePut(shard, key, entry)
+	return s.journalSet(key, value, expiry, ts)
 }
 
 func (s *Store) GetUnlocked(key string) (interface{}, error) {
@@ -29,36 +38,42 @@ func (s *Store) GetUnlocked(key string) (interface{}, error) {
 }
 
 func (s *Store) IncrUnlocked(key string) (int64, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
+	ts := s.stampTS()
+	journal := func() error { return s.logAOF([]string{"INCR", key}, ts) }
+
 	entry, ok := shard.data[key]
 	if !ok {
 		shard.data[key] = &Entry{
 			Value:     int64(1),
 			ExpiresAt: nil,
+			UpdatedAt: ts,
 		}
-		s.logAOF([]string{"INCR", key})
-		return 1, nil
+		return 1, journal()
 	}
 	if entry.ExpiresAt != nil && time.Now().After(*entry.ExpiresAt) {
 		delete(shard.data, key)
 		shard.data[key] = &Entry{
 			Value:     int64(1),
 			ExpiresAt: nil,
+			UpdatedAt: ts,
 		}
-		s.logAOF([]string{"INCR", key})
-		return 1, nil
+		return 1, journal()
 	}
 	switch v := entry.Value.(type) {
 	case int64:
 		newVal := v + 1
 		entry.Value = newVal
-		s.logAOF([]string{"INCR", key})
-		return newVal, nil
+		entry.UpdatedAt = ts
+		return newVal, journal()
 	case int:
 		newVal := int64(v) + 1
 		entry.Value = newVal
-		s.logAOF([]string{"INCR", key})
-		return newVal, nil
+		entry.UpdatedAt = ts
+		return newVal, journal()
 	case string:
 		var intVal int64
 		if _, err := fmt.Sscanf(v, "%d", &intVal); err != nil {
@@ -66,35 +81,51 @@ func (s *Store) IncrUnlocked(key string) (int64, error) {
 		}
 		newVal := intVal + 1
 		entry.Value = newVal
-		s.logAOF([]string{"INCR", key})
-		return newVal, nil
+		entry.UpdatedAt = ts
+		return newVal, journal()
 	default:
 		return 0, ErrWrongType
 	}
 }
 
 func (s *Store) DelUnlocked(keys ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	count := 0
 	for _, key := range keys {
 		shard := s.getShard(key)
-		if _, ok := shard.data[key]; ok {
-			delete(shard.data, key)
+		ts := s.stampTS()
+		if s.applyDel(shard, key, ts) {
 			count++
-			s.logAOF([]string{"DEL", key})
+		}
+		if err := s.logAOF([]string{"DEL", key}, ts); err != nil {
+			return count, err
 		}
 	}
 	return count, nil
 }
 
-func (s *Store) ExpireUnlocked(key string, duration time.Duration) bool {
+// ExpireUnlocked is the MULTI/EXEC variant of Expire. It journals the
+// absolute expiration instant as PEXPIREAT.
+func (s *Store) ExpireUnlocked(key string, duration time.Duration) (bool, error) {
+	if s.isStopped() {
+		return false, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	entry, ok := shard.data[key]
 	if !ok {
-		return false
+		return false, nil
 	}
+	ts := s.stampTS()
 	expiresAt := time.Now().Add(duration)
 	entry.ExpiresAt = &expiresAt
-	return true
+	entry.UpdatedAt = ts
+	cmd := []string{"PEXPIREAT", key, strconv.FormatInt(expiresAt.UnixMilli(), 10)}
+	if err := s.logAOF(cmd, ts); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) TTLUnlocked(key string) time.Duration {
@@ -129,16 +160,20 @@ func (s *Store) KeysUnlocked(pattern string) []string {
 // Hash unlocked methods
 
 func (s *Store) HSetUnlocked(key, field, value string) (bool, error) {
+	if s.isStopped() {
+		return false, ErrStoreStopped
+	}
 	shard := s.getShard(key)
+	ts := s.stampTS()
 	entry, ok := shard.data[key]
 	if !ok {
 		hash := NewHash()
 		hash.Fields[field] = value
 		shard.data[key] = &Entry{
-			Value: hash,
+			Value:     hash,
+			UpdatedAt: ts,
 		}
-		s.logAOF([]string{"HSET", key, field, value})
-		return true, nil
+		return true, s.logAOF([]string{"HSET", key, field, value}, ts)
 	}
 	hash, ok := entry.Value.(*Hash)
 	if !ok {
@@ -146,8 +181,8 @@ func (s *Store) HSetUnlocked(key, field, value string) (bool, error) {
 	}
 	_, exists := hash.Fields[field]
 	hash.Fields[field] = value
-	s.logAOF([]string{"HSET", key, field, value})
-	return !exists, nil
+	entry.UpdatedAt = ts
+	return !exists, s.logAOF([]string{"HSET", key, field, value}, ts)
 }
 
 func (s *Store) HGetUnlocked(key, field string) (string, error) {
@@ -168,6 +203,9 @@ func (s *Store) HGetUnlocked(key, field string) (string, error) {
 }
 
 func (s *Store) HDelUnlocked(key string, fields ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	entry, ok := shard.data[key]
 	if !ok {
@@ -178,12 +216,18 @@ func (s *Store) HDelUnlocked(key string, fields ...string) (int, error) {
 		return 0, ErrWrongType
 	}
 	count := 0
+	ts := s.stampTS()
 	for _, field := range fields {
 		if _, ok := hash.Fields[field]; ok {
 			delete(hash.Fields, field)
-			s.logAOF([]string{"HDEL", key, field})
+			if err := s.logAOF([]string{"HDEL", key, field}, ts); err != nil {
+				return count, err
+			}
 			count++
 		}
+	}
+	if count > 0 {
+		entry.UpdatedAt = ts
 	}
 	return count, nil
 }
@@ -221,7 +265,11 @@ func (s *Store) HLenUnlocked(key string) (int, error) {
 // List unlocked methods
 
 func (s *Store) LPushUnlocked(key string, values ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
+	ts := s.stampTS()
 	entry, ok := shard.data[key]
 	if !ok {
 		list := NewList()
@@ -229,9 +277,12 @@ func (s *Store) LPushUnlocked(key string, values ...string) (int, error) {
 			list.elements = append([]string{v}, list.elements...)
 		}
 		shard.data[key] = &Entry{
-			Value: list,
+			Value:     list,
+			UpdatedAt: ts,
 		}
-		s.logAOF(append([]string{"LPUSH", key}, values...))
+		if err := s.logAOF(append([]string{"LPUSH", key}, values...), ts); err != nil {
+			return 0, err
+		}
 		return len(list.elements), nil
 	}
 	list, ok := entry.Value.(*List)
@@ -241,20 +292,30 @@ func (s *Store) LPushUnlocked(key string, values ...string) (int, error) {
 	for _, v := range values {
 		list.elements = append([]string{v}, list.elements...)
 	}
-	s.logAOF(append([]string{"LPUSH", key}, values...))
+	entry.UpdatedAt = ts
+	if err := s.logAOF(append([]string{"LPUSH", key}, values...), ts); err != nil {
+		return 0, err
+	}
 	return len(list.elements), nil
 }
 
 func (s *Store) RPushUnlocked(key string, values ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
+	ts := s.stampTS()
 	entry, ok := shard.data[key]
 	if !ok {
 		list := NewList()
 		list.elements = append(list.elements, values...)
 		shard.data[key] = &Entry{
-			Value: list,
+			Value:     list,
+			UpdatedAt: ts,
 		}
-		s.logAOF(append([]string{"RPUSH", key}, values...))
+		if err := s.logAOF(append([]string{"RPUSH", key}, values...), ts); err != nil {
+			return 0, err
+		}
 		return len(list.elements), nil
 	}
 	list, ok := entry.Value.(*List)
@@ -262,11 +323,17 @@ func (s *Store) RPushUnlocked(key string, values ...string) (int, error) {
 		return 0, ErrWrongType
 	}
 	list.elements = append(list.elements, values...)
-	s.logAOF(append([]string{"RPUSH", key}, values...))
+	entry.UpdatedAt = ts
+	if err := s.logAOF(append([]string{"RPUSH", key}, values...), ts); err != nil {
+		return 0, err
+	}
 	return len(list.elements), nil
 }
 
 func (s *Store) LPopUnlocked(key string) (string, error) {
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	entry, ok := shard.data[key]
 	if !ok {
@@ -285,11 +352,14 @@ func (s *Store) LPopUnlocked(key string) (string, error) {
 	if len(list.elements) == 0 {
 		delete(shard.data, key)
 	}
-	s.logAOF([]string{"LPOP", key})
-	return value, nil
+	ts := s.stampTS()
+	return value, s.logAOF([]string{"LPOP", key}, ts)
 }
 
 func (s *Store) RPopUnlocked(key string) (string, error) {
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	entry, ok := shard.data[key]
 	if !ok {
@@ -308,8 +378,8 @@ func (s *Store) RPopUnlocked(key string) (string, error) {
 	if len(list.elements) == 0 {
 		delete(shard.data, key)
 	}
-	s.logAOF([]string{"RPOP", key})
-	return value, nil
+	ts := s.stampTS()
+	return value, s.logAOF([]string{"RPOP", key}, ts)
 }
 
 func (s *Store) LLenUnlocked(key string) (int, error) {
@@ -373,6 +443,9 @@ func (s *Store) LIndexUnlocked(key string, index int) (string, error) {
 }
 
 func (s *Store) LTrimUnlocked(key string, start, stop int) error {
+	if s.isStopped() {
+		return ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	entry, ok := shard.data[key]
 	if !ok {
@@ -391,12 +464,12 @@ func (s *Store) LTrimUnlocked(key string, start, stop int) error {
 	stop = normalizeIndex(stop, length)
 	start = clamp(start, length)
 	stop = clamp(stop, length)
+	ts := s.stampTS()
 	if start > stop {
 		delete(shard.data, key)
-		s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)})
-		return nil
+		return s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)}, ts)
 	}
 	list.elements = list.elements[start : stop+1]
-	s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)})
-	return nil
+	entry.UpdatedAt = ts
+	return s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)}, ts)
 }

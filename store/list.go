@@ -67,24 +67,46 @@ func clamp(index, length int) int {
 // does not exist, a new list is created. It returns the length of the list
 // after the push. It is safe for concurrent use by multiple goroutines.
 func (s *Store) LPush(key string, values ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
+
+	ts := s.stampTS()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		if s.loading {
+			if buriedTS, buried := shard.tombstones[key]; buried && buriedTS >= ts {
+				return 0, nil
+			}
+		}
 		list := NewList()
 		// Prepend values so first arg ends up closest to head
 		for _, v := range values {
 			list.elements = append([]string{v}, list.elements...)
 		}
 		shard.data[key] = &Entry{
-			Value: list,
+			Value:     list,
+			UpdatedAt: ts,
+		}
+		if s.loading {
+			shard.tombstones[key] = ts
 		}
 
-		s.logAOF(append([]string{"LPUSH", key}, values...))
+		return len(list.elements), s.logAOF(append([]string{"LPUSH", key}, values...), ts)
+	}
 
-		return len(list.elements), nil
+	if s.staleDuringLoad(shard, key, ts) {
+		if list, ok := entry.Value.(*List); ok {
+			return len(list.elements), nil
+		}
+		return 0, nil
 	}
 
 	list, ok := entry.Value.(*List)
@@ -100,30 +122,51 @@ func (s *Store) LPush(key string, values ...string) (int, error) {
 		list.elements = append([]string{v}, list.elements...)
 	}
 
-	s.logAOF(append([]string{"LPUSH", key}, values...))
-
-	return len(list.elements), nil
+	entry.UpdatedAt = ts
+	return len(list.elements), s.logAOF(append([]string{"LPUSH", key}, values...), ts)
 }
 
 // RPush appends one or more values to the list stored at key. If the key
 // does not exist, a new list is created. It returns the length of the list
 // after the push. It is safe for concurrent use by multiple goroutines.
 func (s *Store) RPush(key string, values ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
+
+	ts := s.stampTS()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		if s.loading {
+			if buriedTS, buried := shard.tombstones[key]; buried && buriedTS >= ts {
+				return 0, nil
+			}
+		}
 		list := NewList()
 		list.elements = append(list.elements, values...)
 		shard.data[key] = &Entry{
-			Value: list,
+			Value:     list,
+			UpdatedAt: ts,
+		}
+		if s.loading {
+			shard.tombstones[key] = ts
 		}
 
-		s.logAOF(append([]string{"RPUSH", key}, values...))
+		return len(list.elements), s.logAOF(append([]string{"RPUSH", key}, values...), ts)
+	}
 
-		return len(list.elements), nil
+	if s.staleDuringLoad(shard, key, ts) {
+		if list, ok := entry.Value.(*List); ok {
+			return len(list.elements), nil
+		}
+		return 0, nil
 	}
 
 	list, ok := entry.Value.(*List)
@@ -136,9 +179,8 @@ func (s *Store) RPush(key string, values ...string) (int, error) {
 
 	list.elements = append(list.elements, values...)
 
-	s.logAOF(append([]string{"RPUSH", key}, values...))
-
-	return len(list.elements), nil
+	entry.UpdatedAt = ts
+	return len(list.elements), s.logAOF(append([]string{"RPUSH", key}, values...), ts)
 }
 
 // LPop removes and returns the first element of the list stored at key.
@@ -146,9 +188,15 @@ func (s *Store) RPush(key string, values ...string) (int, error) {
 // if the key does not exist or the list is empty.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LPop(key string) (string, error) {
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 
 	entry, ok := shard.data[key]
 	if !ok {
@@ -175,7 +223,10 @@ func (s *Store) LPop(key string) (string, error) {
 		delete(shard.data, key)
 	}
 
-	s.logAOF([]string{"LPOP", key})
+	ts := s.stampTS()
+	if err := s.logAOF([]string{"LPOP", key}, ts); err != nil {
+		return value, err
+	}
 
 	return value, nil
 }
@@ -185,9 +236,15 @@ func (s *Store) LPop(key string) (string, error) {
 // if the key does not exist or the list is empty.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) RPop(key string) (string, error) {
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return "", ErrStoreStopped
+	}
 
 	entry, ok := shard.data[key]
 	if !ok {
@@ -214,7 +271,10 @@ func (s *Store) RPop(key string) (string, error) {
 		delete(shard.data, key)
 	}
 
-	s.logAOF([]string{"RPOP", key})
+	ts := s.stampTS()
+	if err := s.logAOF([]string{"RPOP", key}, ts); err != nil {
+		return value, err
+	}
 
 	return value, nil
 }
@@ -323,9 +383,15 @@ func (s *Store) LIndex(key string, index int) (string, error) {
 // deleted. Negative indices count from the end of the list.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LTrim(key string, start, stop int) error {
+	if s.isStopped() {
+		return ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return ErrStoreStopped
+	}
 
 	entry, ok := shard.data[key]
 	if !ok {
@@ -355,14 +421,13 @@ func (s *Store) LTrim(key string, start, stop int) error {
 	if start > stop {
 		delete(shard.data, key)
 
-		s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)})
-
-		return nil
+		ts := s.stampTS()
+		return s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)}, ts)
 	}
 
 	list.elements = list.elements[start : stop+1]
 
-	s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)})
-
-	return nil
+	ts := s.stampTS()
+	entry.UpdatedAt = ts
+	return s.logAOF([]string{"LTRIM", key, strconv.Itoa(start), strconv.Itoa(stop)}, ts)
 }

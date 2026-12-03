@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/pprof"
@@ -236,7 +238,20 @@ func (s *HTTPServer) setValue(c *gin.Context) {
 		return
 	}
 
-	if err := s.store.Set(key, value, nil); err != nil {
+	// Normalize the JSON body to a persistable scalar. Both a bare scalar
+	// ("hello", 42, true) and the {"value": ...} envelope used historically
+	// are accepted; the result is stored as a string so it round-trips
+	// through both AOF and RDB. Objects without a scalar "value" field are
+	// rejected rather than silently dropped on the next snapshot.
+	stored, err := normalizeHTTPValue(value)
+	if err != nil {
+		s.metrics.errorRate.WithLabelValues("set_error").Inc()
+		s.metrics.commandsTotal.WithLabelValues("set", "error").Inc()
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if err := s.store.Set(key, stored, nil); err != nil {
 		s.metrics.errorRate.WithLabelValues("set_error").Inc()
 		s.metrics.commandsTotal.WithLabelValues("set", "error").Inc()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -248,6 +263,50 @@ func (s *HTTPServer) setValue(c *gin.Context) {
 	s.updateKeyspaceSize()
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// normalizeHTTPValue accepts either a bare JSON scalar or the legacy
+// {"value": <scalar>} envelope and returns the scalar as a string the store
+// can persist and replay. Bare objects/arrays are rejected because neither the
+// AOF grammar nor the RDB format can represent them, which previously caused
+// such values to vanish on the next snapshot.
+func normalizeHTTPValue(v interface{}) (string, error) {
+	if m, ok := v.(map[string]interface{}); ok {
+		inner, present := m["value"]
+		if !present {
+			return "", fmt.Errorf("object body must contain a scalar \"value\" field")
+		}
+		return normalizeScalar(inner)
+	}
+	return normalizeScalar(v)
+}
+
+// normalizeScalar converts a JSON-decoded value into a string the store can
+// persist. Strings, numbers, booleans and null are supported; objects and
+// arrays are rejected.
+func normalizeScalar(v interface{}) (string, error) {
+	switch x := v.(type) {
+	case string:
+		return x, nil
+	case nil:
+		return "", nil
+	case bool:
+		if x {
+			return "true", nil
+		}
+		return "false", nil
+	case float64:
+		// JSON numbers decode as float64. Use a compact representation that
+		// matches integer encoding when the value is integral.
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10), nil
+		}
+		return strconv.FormatFloat(x, 'g', -1, 64), nil
+	case json.Number:
+		return x.String(), nil
+	default:
+		return "", fmt.Errorf("only scalar JSON values (string, number, boolean, null) can be stored")
+	}
 }
 
 // updateKeyspaceSize updates the keyspace size metric

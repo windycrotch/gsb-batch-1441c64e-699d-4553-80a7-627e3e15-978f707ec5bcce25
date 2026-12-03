@@ -22,21 +22,44 @@ func NewHash() *Hash {
 // exist, a new hash is created. It returns true if the field was newly created.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) HSet(key, field, value string) (bool, error) {
+	if s.isStopped() {
+		return false, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return false, ErrStoreStopped
+	}
+
+	ts := s.stampTS()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		// A newer tombstone (from a later DEL) must not be overwritten while
+		// merging persistence files.
+		if s.loading {
+			if buriedTS, buried := shard.tombstones[key]; buried && buriedTS >= ts {
+				return false, nil
+			}
+		}
 		hash := NewHash()
 		hash.Fields[field] = value
 		shard.data[key] = &Entry{
-			Value: hash,
+			Value:     hash,
+			UpdatedAt: ts,
 		}
+		if s.loading {
+			shard.tombstones[key] = ts
+		}
+		return true, s.logAOF([]string{"HSET", key, field, value}, ts)
+	}
 
-		s.logAOF([]string{"HSET", key, field, value})
-
-		return true, nil
+	if s.loading && entry.UpdatedAt >= ts {
+		return false, nil
+	}
+	if s.staleDuringLoad(shard, key, ts) {
+		return false, nil
 	}
 
 	hash, ok := entry.Value.(*Hash)
@@ -49,10 +72,9 @@ func (s *Store) HSet(key, field, value string) (bool, error) {
 
 	_, exists := hash.Fields[field]
 	hash.Fields[field] = value
+	entry.UpdatedAt = ts
 
-	s.logAOF([]string{"HSET", key, field, value})
-
-	return !exists, nil
+	return !exists, s.logAOF([]string{"HSET", key, field, value}, ts)
 }
 
 // HGet returns the value associated with field in the hash stored at key.
@@ -88,9 +110,15 @@ func (s *Store) HGet(key, field string) (string, error) {
 // the number of fields removed. It is safe for concurrent use by multiple
 // goroutines.
 func (s *Store) HDel(key string, fields ...string) (int, error) {
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
+	if s.isStopped() {
+		return 0, ErrStoreStopped
+	}
 
 	entry, ok := shard.data[key]
 	if !ok {
@@ -103,17 +131,26 @@ func (s *Store) HDel(key string, fields ...string) (int, error) {
 	}
 
 	hash.mu.Lock()
-	defer hash.mu.Unlock()
-
 	count := 0
 	for _, field := range fields {
 		if _, ok := hash.Fields[field]; ok {
 			delete(hash.Fields, field)
-			s.logAOF([]string{"HDEL", key, field})
 			count++
 		}
 	}
+	hash.mu.Unlock()
 
+	if count == 0 {
+		return 0, nil
+	}
+
+	ts := s.stampTS()
+	entry.UpdatedAt = ts
+	for _, field := range fields {
+		if err := s.logAOF([]string{"HDEL", key, field}, ts); err != nil {
+			return count, err
+		}
+	}
 	return count, nil
 }
 

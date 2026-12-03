@@ -5,7 +5,9 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hoangNguyenDev3/kache/pubsub"
@@ -38,6 +41,23 @@ type TCPServer struct {
 	done     chan struct{}
 	pubsub   *pubsub.PubSub
 	clients  sync.Map
+
+	stopOnce sync.Once
+	// draining is set once shutdown begins. While draining, connection
+	// handlers keep processing every command already received (including a
+	// backlog of pipelined commands) but use a short read deadline so an idle
+	// connection exits promptly instead of waiting out the full client
+	// timeout.
+	draining atomic.Bool
+	// inFlight counts commands currently being executed. Shutdown waits for
+	// these to finish before closing sockets, so a command accepted before
+	// the signal always completes and replies; only data still queued behind
+	// it (unprocessed) can be abandoned.
+	inFlight atomic.Int64
+	// liveConns counts active connection handlers. Increments happen before a
+	// handler goroutine starts; Shutdown closes the connections and then polls
+	// this counter until it drains, avoiding a WaitGroup Add/Wait race.
+	liveConns atomic.Int64
 }
 
 // Config holds TCP server configuration.
@@ -60,6 +80,11 @@ func NewTCPServer(store *store.Store, config *Config, ps *pubsub.PubSub) *TCPSer
 	}
 }
 
+// registerConn accounts for a new connection; call it before launching the
+// handler goroutine. unregisterConn is deferred inside the handler.
+func (s *TCPServer) registerConn()   { s.liveConns.Add(1) }
+func (s *TCPServer) unregisterConn() { s.liveConns.Add(-1) }
+
 // Start binds the TCP server to addr and begins accepting connections.
 // It returns immediately; connections are handled in background goroutines.
 func (s *TCPServer) Start(addr string) error {
@@ -81,27 +106,66 @@ func (s *TCPServer) Start(addr string) error {
 }
 
 // Stop signals the server to shut down, closes all client connections,
-// and releases the listener.
+// and releases the listener. It is kept for backward compatibility; new
+// callers should prefer Shutdown, which waits for in-flight commands.
 func (s *TCPServer) Stop() error {
-	// Signal shutdown
-	close(s.done)
+	return s.Shutdown(context.Background())
+}
 
-	// Close all client connections
-	s.clients.Range(func(key, value interface{}) bool {
-		if client, ok := key.(*Client); ok {
-			client.conn.Close()
+// Shutdown performs a graceful drain: it stops accepting new connections and
+// waits up to ctx for commands already being processed to complete (their
+// AOF records are flushed by store.Stop afterwards). It does not wait on idle
+// keep-alive connections blocked on a read — those are closed immediately
+// after the in-flight commands drain, so shutdown completes promptly even
+// with long-lived idle clients.
+func (s *TCPServer) Shutdown(ctx context.Context) error {
+	var stopErr error
+	s.stopOnce.Do(func() {
+		// Stop accepting new connections.
+		close(s.done)
+
+		if s.listener != nil {
+			if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				stopErr = fmt.Errorf("failed to close listener: %w", err)
+			}
+			s.listener = nil
 		}
-		return true
+
+		// Enter draining mode: no new connections are accepted. Handlers
+		// finish every command already executing (tracked by inFlight), then
+		// block on a short deadline for further input.
+		s.draining.Store(true)
+
+		deadline, hasDeadline := ctx.Deadline()
+		withinDeadline := func() bool {
+			return !hasDeadline || time.Now().Before(deadline)
+		}
+
+		// Phase 1: let every command already executing run to completion and
+		// flush its reply. This is the durability boundary for accepted writes.
+		for s.inFlight.Load() > 0 && withinDeadline() {
+			time.Sleep(time.Millisecond)
+		}
+
+		// Phase 2: no command is executing. Close sockets so handlers parked
+		// waiting for a new command return immediately rather than waiting out
+		// the original read deadline. Any still-unparsed pipelined backlog is
+		// abandoned and its client sees a clean connection failure.
+		s.clients.Range(func(key, value interface{}) bool {
+			if client, ok := key.(*Client); ok {
+				client.conn.Close()
+			}
+			return true
+		})
+
+		for s.liveConns.Load() > 0 && withinDeadline() {
+			time.Sleep(time.Millisecond)
+		}
+		if s.liveConns.Load() > 0 {
+			slog.Warn("tcp shutdown: timed out draining connections")
+		}
 	})
-
-	// Close the listener
-	if s.listener != nil {
-		if err := s.listener.Close(); err != nil {
-			return fmt.Errorf("failed to close listener: %w", err)
-		}
-		s.listener = nil
-	}
-	return nil
+	return stopErr
 }
 
 func (s *TCPServer) acceptConnections() {
@@ -121,7 +185,11 @@ func (s *TCPServer) acceptConnections() {
 				}
 				return
 			}
-			go s.handleConnection(conn)
+			s.registerConn()
+			go func() {
+				defer s.unregisterConn()
+				s.handleConnection(conn)
+			}()
 		}
 	}
 }
@@ -143,137 +211,159 @@ func (s *TCPServer) handleConnection(conn net.Conn) {
 	defer writer.Flush()
 
 	for {
-		select {
-		case <-s.done:
+		// While draining, use a short deadline so an idle connection exits
+		// promptly; data already in the socket is still read and processed.
+		readTimeout := s.config.ClientTimeout
+		if s.draining.Load() {
+			readTimeout = 200 * time.Millisecond
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 			return
-		default:
-			// Set read deadline
-			if err := conn.SetReadDeadline(time.Now().Add(s.config.ClientTimeout)); err != nil {
+		}
+
+		// Parse RESP command
+		value, err := resp.Parse(reader)
+		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				// During draining a timeout means no more buffered data: the
+				// connection has finished all received commands and can exit.
 				return
 			}
-
-			// Parse RESP command
-			value, err := resp.Parse(reader)
-			if err != nil {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-					return
-				}
-				if err == io.EOF {
-					return
-				}
-				// Send error response to client
-				if err = resp.WriteError(writer, fmt.Sprintf("ERR %v", err)); err != nil {
-					writer.Flush()
-					return
-				}
-				if reader.Buffered() == 0 {
-					writer.Flush()
-				}
-				continue
+			if err == io.EOF {
+				return
 			}
-
-			// Get command name for transaction checks
-			cmdName := ""
-			if value.Type == resp.Array && len(value.Array) > 0 {
-				cmdName = strings.ToUpper(value.Array[0].Str)
-			}
-
-			// Handle SUBSCRIBE specially - enters subscription mode
-			if cmdName == "SUBSCRIBE" {
-				if err := s.handleSubscribe(conn, reader, writer, value, client); err != nil {
-					return
-				}
-				continue
-			}
-
-			// Transaction command queuing
-			if client.inTransaction && cmdName != "EXEC" && cmdName != "DISCARD" && cmdName != "MULTI" {
-				client.txQueue = append(client.txQueue, value)
-				queuedResponse := resp.NewSimpleString("QUEUED")
-				if err := resp.Write(writer, &queuedResponse); err != nil {
-					writer.Flush()
-					return
-				}
-				if reader.Buffered() == 0 {
-					writer.Flush()
-				}
-				client.lastSeen = time.Now()
-				continue
-			}
-
-			var response resp.Value
-
-			switch cmdName {
-			case "MULTI":
-				if client.inTransaction {
-					response = resp.NewError(fmt.Errorf("ERR MULTI calls can not be nested"))
-				} else {
-					client.inTransaction = true
-					client.txQueue = make([]resp.Value, 0)
-					response = resp.NewSimpleString("OK")
-				}
-			case "EXEC":
-				if !client.inTransaction {
-					response = resp.NewError(fmt.Errorf("ERR EXEC without MULTI"))
-				} else {
-					s.store.LockAll()
-					results := make([]resp.Value, 0, len(client.txQueue))
-					for _, queuedValue := range client.txQueue {
-						res, _ := s.processCommand(queuedValue, &unlockedStore{store: s.store})
-						results = append(results, res)
-					}
-					s.store.UnlockAll()
-					client.inTransaction = false
-					client.txQueue = nil
-					response = resp.NewArray(results)
-				}
-			case "DISCARD":
-				if !client.inTransaction {
-					response = resp.NewError(fmt.Errorf("ERR DISCARD without MULTI"))
-				} else {
-					client.inTransaction = false
-					client.txQueue = nil
-					response = resp.NewSimpleString("OK")
-				}
-			case "PUBLISH":
-				if len(value.Array) != 3 {
-					response = resp.NewError(fmt.Errorf("ERR wrong number of arguments for 'publish' command"))
-				} else {
-					channel := value.Array[1].Str
-					message := value.Array[2].Str
-					count := s.pubsub.Publish(channel, message)
-					response = resp.NewInteger(int64(count))
-				}
-			default:
-				var procErr error
-				response, procErr = s.processCommand(value, s.store)
-				if procErr != nil {
-					if err := resp.WriteError(writer, fmt.Sprintf("ERR %v", procErr)); err != nil {
-						writer.Flush()
-						return
-					}
-					if reader.Buffered() == 0 {
-						writer.Flush()
-					}
-					continue
-				}
-			}
-
-			// Send response
-			if err := resp.Write(writer, &response); err != nil {
+			// Send error response to client
+			if err = resp.WriteError(writer, fmt.Sprintf("ERR %v", err)); err != nil {
 				writer.Flush()
 				return
 			}
-
-			// Pipelining: flush only when no more buffered commands
 			if reader.Buffered() == 0 {
 				writer.Flush()
 			}
+			continue
+		}
 
-			// Update last seen time
-			client.lastSeen = time.Now()
+		// Process the command under the in-flight counter so Shutdown waits
+		// for it. The store rejects brand-new mutations once BeginShutdown
+		// runs (after this drain), so an accepted command is either fully
+		// journaled or fails cleanly without a partial AOF record.
+		s.inFlight.Add(1)
+		closeConn := func() bool {
+			defer s.inFlight.Add(-1)
+			return s.handleCommand(conn, reader, writer, value, client)
+		}()
+		if closeConn {
+			return
 		}
 	}
+}
+
+// handleCommand processes one parsed RESP command. It returns true when the
+// connection should be closed. The caller guarantees an in-flight counter is
+// held for the duration of this call.
+func (s *TCPServer) handleCommand(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, value resp.Value, client *Client) bool {
+	cmdName := ""
+	if value.Type == resp.Array && len(value.Array) > 0 {
+		cmdName = strings.ToUpper(value.Array[0].Str)
+	}
+
+	// Handle SUBSCRIBE specially - enters subscription mode
+	if cmdName == "SUBSCRIBE" {
+		if err := s.handleSubscribe(conn, reader, writer, value, client); err != nil {
+			return true
+		}
+		return false
+	}
+
+	// Transaction command queuing
+	if client.inTransaction && cmdName != "EXEC" && cmdName != "DISCARD" && cmdName != "MULTI" {
+		client.txQueue = append(client.txQueue, value)
+		queuedResponse := resp.NewSimpleString("QUEUED")
+		if err := resp.Write(writer, &queuedResponse); err != nil {
+			writer.Flush()
+			return true
+		}
+		if reader.Buffered() == 0 {
+			writer.Flush()
+		}
+		client.lastSeen = time.Now()
+		return false
+	}
+
+	var response resp.Value
+
+	switch cmdName {
+	case "MULTI":
+		if client.inTransaction {
+			response = resp.NewError(fmt.Errorf("ERR MULTI calls can not be nested"))
+		} else {
+			client.inTransaction = true
+			client.txQueue = make([]resp.Value, 0)
+			response = resp.NewSimpleString("OK")
+		}
+	case "EXEC":
+		if !client.inTransaction {
+			response = resp.NewError(fmt.Errorf("ERR EXEC without MULTI"))
+		} else {
+			s.store.LockAll()
+			results := make([]resp.Value, 0, len(client.txQueue))
+			for _, queuedValue := range client.txQueue {
+				res, _ := s.processCommand(queuedValue, &unlockedStore{store: s.store})
+				results = append(results, res)
+			}
+			s.store.UnlockAll()
+			client.inTransaction = false
+			client.txQueue = nil
+			response = resp.NewArray(results)
+		}
+	case "DISCARD":
+		if !client.inTransaction {
+			response = resp.NewError(fmt.Errorf("ERR DISCARD without MULTI"))
+		} else {
+			client.inTransaction = false
+			client.txQueue = nil
+			response = resp.NewSimpleString("OK")
+		}
+	case "PUBLISH":
+		if len(value.Array) != 3 {
+			response = resp.NewError(fmt.Errorf("ERR wrong number of arguments for 'publish' command"))
+		} else {
+			channel := value.Array[1].Str
+			message := value.Array[2].Str
+			count := s.pubsub.Publish(channel, message)
+			response = resp.NewInteger(int64(count))
+		}
+	default:
+		var procErr error
+		response, procErr = s.processCommand(value, s.store)
+		if procErr != nil {
+			if err := resp.WriteError(writer, fmt.Sprintf("ERR %v", procErr)); err != nil {
+				writer.Flush()
+				return true
+			}
+			if reader.Buffered() == 0 {
+				writer.Flush()
+			}
+			return false
+		}
+	}
+
+	// Send response
+	if err := resp.Write(writer, &response); err != nil {
+		writer.Flush()
+		return true
+	}
+
+	// Always flush the response before returning to the read loop. Pipelined
+	// requests may have left earlier replies buffered; flushing here
+	// guarantees a client whose connection is closed during shutdown still
+	// receives the reply to every command it sent.
+	if err := writer.Flush(); err != nil {
+		return true
+	}
+
+	client.lastSeen = time.Now()
+	return false
 }
 
 func (s *TCPServer) handleSubscribe(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, value resp.Value, client *Client) error {
@@ -458,7 +548,7 @@ type storeOps interface {
 	HDel(key string, fields ...string) (int, error)
 	HGetAll(key string) (map[string]string, error)
 	HLen(key string) (int, error)
-	Expire(key string, duration time.Duration) bool
+	Expire(key string, duration time.Duration) (bool, error)
 	TTL(key string) time.Duration
 	Keys(pattern string) []string
 	LPush(key string, values ...string) (int, error)
@@ -502,7 +592,7 @@ func (u *unlockedStore) HGetAll(key string) (map[string]string, error) {
 func (u *unlockedStore) HLen(key string) (int, error) {
 	return u.store.HLenUnlocked(key)
 }
-func (u *unlockedStore) Expire(key string, duration time.Duration) bool {
+func (u *unlockedStore) Expire(key string, duration time.Duration) (bool, error) {
 	return u.store.ExpireUnlocked(key, duration)
 }
 func (u *unlockedStore) TTL(key string) time.Duration {
@@ -785,7 +875,10 @@ func (s *TCPServer) processCommand(value resp.Value, st storeOps) (resp.Value, e
 			return resp.NewError(fmt.Errorf("ERR value is not an integer or out of range")), nil
 		}
 
-		ok := st.Expire(key, time.Duration(seconds)*time.Second)
+		ok, err := st.Expire(key, time.Duration(seconds)*time.Second)
+		if err != nil {
+			return resp.NewError(err), nil
+		}
 		if ok {
 			return resp.NewInteger(1), nil
 		}

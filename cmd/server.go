@@ -115,7 +115,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 		fsyncPolicy = store.FsyncEverySec
 	}
 
-	// Load data from disk if enabled
+	// Load data from disk if enabled. RDB and AOF are merged by per-entry
+	// logical timestamps, so the load order cannot let an older snapshot
+	// value overwrite a newer journal value.
 	if viper.GetBool("rdb-enabled") {
 		if err := s.LoadRDB(viper.GetString("rdb-path")); err != nil {
 			slog.Warn("failed to load RDB", "error", err, "path", viper.GetString("rdb-path"))
@@ -126,9 +128,14 @@ func runServer(cmd *cobra.Command, args []string) error {
 		if err := s.LoadAOF(viper.GetString("aof-path")); err != nil {
 			slog.Warn("failed to load AOF", "error", err, "path", viper.GetString("aof-path"))
 		}
+		// Replay is complete: release tombstone merge bookkeeping before
+		// serving live traffic.
+		s.EndLoading()
 		if err := s.EnableAOF(viper.GetString("aof-path"), fsyncPolicy); err != nil {
 			slog.Warn("failed to enable AOF", "error", err, "path", viper.GetString("aof-path"))
 		}
+	} else {
+		s.EndLoading()
 	}
 
 	// Start TCP server
@@ -161,10 +168,18 @@ func runServer(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	// Graceful shutdown
+	// Graceful shutdown. The ordering is deliberate:
+	//  1. stop accepting new connections/requests;
+	//  2. wait for commands already being processed to finish, so each one
+	//     either completes its AOF record and replies OK, or fails without
+	//     leaving a partial record;
+	//  3. flip the store's shutdown flag and close+fsync the AOF;
+	//  4. take a final RDB snapshot using the same on-disk state.
 	slog.Info("shutting down")
-	if err := tcpServer.Stop(); err != nil {
-		slog.Warn("tcp server stop error", "error", err)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := tcpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("tcp server shutdown error", "error", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -173,6 +188,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		slog.Warn("http server shutdown error", "error", err)
 	}
 
+	s.BeginShutdown()
 	s.Stop()
 
 	// Save data to disk if enabled
