@@ -118,6 +118,10 @@ Build your own plugins for:
 
 For more info and a full guide on how to use this library, check out the [Docs](https://authula.vercel.app/docs).
 
+Local engineering notes:
+
+- [Shutdown and Restart Lifecycle](./docs/shutdown-lifecycle.md) — ordered shutdown phases, timeout/exit codes, restart isolation and reentrant cleanup.
+
 ---
 
 ### SDKs
