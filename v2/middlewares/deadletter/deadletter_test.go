@@ -88,6 +88,37 @@ func TestRetry_Process(t *testing.T) {
 		assert.True(t, called)
 	})
 
+	t.Run("if producing the dead letter fails, the error is not swallowed", func(t *testing.T) {
+		produceErr := errors.New("produce failed")
+		middleware := deadletter.NewDeadletterMiddleware(newProducer(func(item *kafka.Message) error {
+			return produceErr
+		}), 1, func(err error) {})
+		msg := &kafka.Message{Value: []byte("original-value")}
+		retrycounter.SetCount(msg, 2)
+		err := middleware.Process(context.Background(), msg, func(ctx context.Context, item *kafka.Message) error {
+			return errors.New("random error")
+		})
+		assert.ErrorIs(t, err, produceErr)
+		var typed *deadletter.ProduceError
+		assert.ErrorAs(t, err, &typed, "the error must be recognizable so the retry middleware stops retrying")
+		assert.Equal(t, "original-value", string(msg.Value))
+	})
+
+	t.Run("if built without an onProduceErrors callback, a produce error is still returned", func(t *testing.T) {
+		produceErr := errors.New("produce failed")
+		middleware := deadletter.NewBuilder().Build(newProducer(func(item *kafka.Message) error {
+			return produceErr
+		}), 1)
+		msg := &kafka.Message{}
+		retrycounter.SetCount(msg, 5)
+		assert.NotPanics(t, func() {
+			err := middleware.Process(context.Background(), msg, func(ctx context.Context, item *kafka.Message) error {
+				return errors.New("random error")
+			})
+			assert.ErrorIs(t, err, produceErr)
+		})
+	})
+
 	t.Run("if created via builder without optional callbacks, it works the same", func(t *testing.T) {
 		middleware := deadletter.NewBuilder().Build(nil, 2)
 		assert.NotPanics(t, func() {

@@ -2,12 +2,33 @@ package deadletter
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 
 	"github.com/honestbank/kp/v2/internal/retrycounter"
 	"github.com/honestbank/kp/v2/middlewares"
 )
+
+// ProduceError wraps a failure to produce the dead letter message. It is
+// returned (not swallowed) so the caller knows the transfer failed and does
+// not commit the offset: the original message stays available and the dead
+// letter produce is attempted again when the message is re-consumed.
+//
+// The retry middleware recognizes this error and does NOT re-queue the
+// message to the retry topic: the message already reached the retry
+// threshold, so retrying stops here.
+type ProduceError struct {
+	Err error
+}
+
+func (e *ProduceError) Error() string {
+	return fmt.Sprintf("producing the dead letter message: %v", e.Err)
+}
+
+func (e *ProduceError) Unwrap() error {
+	return e.Err
+}
 
 type Builder struct {
 	onSuccess       func()          // called when the next middleware is executed successfully
@@ -37,9 +58,12 @@ func (r deadletter) Process(ctx context.Context, item *kafka.Message, next func(
 		return err
 	}
 	r.optionals.onDeadLetter(err)
-	err = r.producer.ProduceRaw(&kafka.Message{Value: item.Value, Key: item.Key, Headers: item.Headers, Timestamp: item.Timestamp, TimestampType: item.TimestampType, Opaque: item.Opaque})
-	if err != nil {
-		r.optionals.onProduceErrors(err)
+	produceErr := r.producer.ProduceRaw(&kafka.Message{Value: item.Value, Key: item.Key, Headers: item.Headers, Timestamp: item.Timestamp, TimestampType: item.TimestampType, Opaque: item.Opaque})
+	if produceErr != nil {
+		r.optionals.onProduceErrors(produceErr)
+		// Do not swallow the error: the caller must not commit the offset, so
+		// the original message stays available and can be processed again.
+		return &ProduceError{Err: produceErr}
 	}
 
 	return nil
@@ -52,9 +76,10 @@ func NewDeadletterMiddleware(producer Producer, threshold int, onProduceErrors f
 
 func NewBuilder() *Builder {
 	return &Builder{
-		onSuccess:    func() {},
-		onRetry:      func(err error) {},
-		onDeadLetter: func(err error) {},
+		onSuccess:       func() {},
+		onRetry:         func(err error) {},
+		onDeadLetter:    func(err error) {},
+		onProduceErrors: func(err error) {},
 	}
 }
 
@@ -83,9 +108,14 @@ func (b *Builder) OnProduceErrors(f func(err error)) *Builder {
 }
 
 func (b *Builder) Build(producer Producer, threshold int) middlewares.KPMiddleware[*kafka.Message] {
+	optionals := *b
+	if optionals.onProduceErrors == nil {
+		optionals.onProduceErrors = func(err error) {}
+	}
+
 	return deadletter{
 		producer:  producer,
 		threshold: threshold,
-		optionals: *b,
+		optionals: optionals,
 	}
 }

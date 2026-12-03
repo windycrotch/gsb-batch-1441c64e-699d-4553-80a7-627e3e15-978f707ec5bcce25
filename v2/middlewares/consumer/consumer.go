@@ -22,9 +22,15 @@ func (c consumerMiddleware) Process(ctx context.Context, item *kafka.Message, ne
 	if msg == nil {
 		return nil
 	}
-	defer c.consumer.Commit(msg)
+	err := next(ctx, msg)
+	if err != nil {
+		// Do not commit: the chain failed to hand the message off (e.g. the
+		// retry or deadletter produce failed), so the offset must stay
+		// uncommitted and the message can be consumed again later.
+		return err
+	}
 
-	return next(ctx, msg)
+	return c.consumer.Commit(msg)
 }
 
 // Close leaves the consumer group and releases the underlying handle. kp.Run

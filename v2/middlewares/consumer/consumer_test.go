@@ -43,6 +43,30 @@ func (m *mockConsumer) Close() error {
 	return nil
 }
 
+// commitTrackingConsumer records commits so tests can assert when the offset
+// is (not) committed.
+type commitTrackingConsumer struct {
+	msg       *kafka.Message
+	committed []*kafka.Message
+}
+
+func (c *commitTrackingConsumer) GetMessage() *kafka.Message {
+	msg := c.msg
+	c.msg = nil
+
+	return msg
+}
+
+func (c *commitTrackingConsumer) Commit(message *kafka.Message) error {
+	c.committed = append(c.committed, message)
+
+	return nil
+}
+
+func (c *commitTrackingConsumer) Close() error {
+	return nil
+}
+
 func TestConsumerMiddleware_Process(t *testing.T) {
 	t.Run("if the message is not nil, it doesn't call GetMessage", func(t *testing.T) {
 		c := &mockConsumer{}
@@ -88,5 +112,24 @@ func TestConsumerMiddleware_Process(t *testing.T) {
 			return nil
 		})
 		assert.NoError(t, err)
+	})
+	t.Run("if the chain succeeds, the offset is committed", func(t *testing.T) {
+		c := &commitTrackingConsumer{msg: &kafka.Message{Value: []byte("value")}}
+		middleware := consumer.NewConsumerMiddleware(c)
+		err := middleware.Process(context.Background(), nil, func(ctx context.Context, item *kafka.Message) error {
+			return nil
+		})
+		assert.NoError(t, err)
+		assert.Len(t, c.committed, 1)
+	})
+	t.Run("if the chain fails, the offset is not committed so the message can be consumed again", func(t *testing.T) {
+		c := &commitTrackingConsumer{msg: &kafka.Message{Value: []byte("value")}}
+		middleware := consumer.NewConsumerMiddleware(c)
+		chainErr := errors.New("transfer failed")
+		err := middleware.Process(context.Background(), nil, func(ctx context.Context, item *kafka.Message) error {
+			return chainErr
+		})
+		assert.ErrorIs(t, err, chainErr)
+		assert.Empty(t, c.committed)
 	})
 }

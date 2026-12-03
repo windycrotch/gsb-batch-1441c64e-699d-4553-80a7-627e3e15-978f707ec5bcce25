@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/honestbank/kp/v2/internal/retrycounter"
+	"github.com/honestbank/kp/v2/middlewares/deadletter"
 	"github.com/honestbank/kp/v2/middlewares/retry"
 	"github.com/honestbank/kp/v2/producer"
 )
@@ -82,5 +83,58 @@ func TestRetry_Process(t *testing.T) {
 			return errors.New("random error")
 		})
 		assert.True(t, called)
+	})
+
+	t.Run("if producing fails while retrying, the error is not swallowed", func(t *testing.T) {
+		produceErr := errors.New("produce failed")
+		middleware := retry.NewRetryMiddleware(newProducer(func(item *kafka.Message) error {
+			return produceErr
+		}), func(err error) {})
+		msg := &kafka.Message{Value: []byte("original-value")}
+		err := middleware.Process(context.Background(), msg, func(ctx context.Context, item *kafka.Message) error {
+			return errors.New("random error")
+		})
+		assert.ErrorIs(t, err, produceErr)
+		// the original message is untouched apart from the incremented count,
+		// so it can be processed again
+		assert.Equal(t, "original-value", string(msg.Value))
+		assert.Equal(t, 1, retrycounter.GetCount(msg))
+	})
+
+	t.Run("the incremented retry count is written to the produced message headers", func(t *testing.T) {
+		var produced *kafka.Message
+		middleware := retry.NewRetryMiddleware(newProducer(func(item *kafka.Message) error {
+			produced = item
+			return nil
+		}), func(err error) {
+			t.FailNow()
+		})
+		msg := &kafka.Message{}
+		retrycounter.SetCount(msg, 2)
+		err := middleware.Process(context.Background(), msg, func(ctx context.Context, item *kafka.Message) error {
+			return errors.New("random error")
+		})
+		assert.NoError(t, err)
+		assert.NotNil(t, produced)
+		assert.Equal(t, 3, retrycounter.GetCount(produced))
+	})
+
+	t.Run("a dead letter produce failure is propagated without re-queueing the message", func(t *testing.T) {
+		produceErr := &deadletter.ProduceError{Err: errors.New("dead letter topic unavailable")}
+		retryProduced := false
+		middleware := retry.NewRetryMiddleware(newProducer(func(item *kafka.Message) error {
+			retryProduced = true
+			return nil
+		}), func(err error) {
+			t.FailNow()
+		})
+		msg := &kafka.Message{}
+		retrycounter.SetCount(msg, 3)
+		err := middleware.Process(context.Background(), msg, func(ctx context.Context, item *kafka.Message) error {
+			return produceErr
+		})
+		assert.ErrorIs(t, err, produceErr)
+		assert.False(t, retryProduced, "retrying stops once the deadletter middleware took over")
+		assert.Equal(t, 3, retrycounter.GetCount(msg), "the count is not incremented for a dead letter produce failure")
 	})
 }
