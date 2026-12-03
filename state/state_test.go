@@ -22,6 +22,7 @@ package state
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
@@ -854,10 +855,36 @@ func TestClusterInfo(t *testing.T) {
 	test.CheckFail(err, t)
 	err = InsertClusterInfo(&refb)
 	test.CheckFail(err, t)
+	// Re-registering the same cluster name with identical host/port/user is
+	// idempotent and must not add a second record.
 	err = InsertClusterInfo(&refa)
-	//Should fail because Name and Type is a primary key and we're inserting it twice
-	if err == nil {
-		t.FailNow()
+	test.CheckFail(err, t)
+
+	// Re-registering with different coordinates must conflict and must not
+	// overwrite the existing record.
+	refaConflict := refa
+	refaConflict.Host = "state_test_host_changed"
+	err = InsertClusterInfo(&refaConflict)
+	if !errors.Is(err, ErrClusterConflict) {
+		t.Fatalf("Expected ErrClusterConflict on conflicting re-registration, got: %v", err)
+	}
+	refaConflict.Host = refa.Host
+	refaConflict.Port = refa.Port + 1
+	err = InsertClusterInfo(&refaConflict)
+	if !errors.Is(err, ErrClusterConflict) {
+		t.Fatalf("Expected ErrClusterConflict on port mismatch, got: %v", err)
+	}
+	refaConflict.Port = refa.Port
+	refaConflict.User = refa.User + "_changed"
+	err = InsertClusterInfo(&refaConflict)
+	if !errors.Is(err, ErrClusterConflict) {
+		t.Fatalf("Expected ErrClusterConflict on user mismatch, got: %v", err)
+	}
+	// The original record must be untouched by the failed conflicting writes.
+	aOrig, err := ConnectInfoGet(&db.Loc{Cluster: "state_test_cluster1", Name: "state_test_db1"}, db.Master)
+	test.CheckFail(err, t)
+	if aOrig == nil || aOrig.Host != refa.Host || aOrig.Port != refa.Port || aOrig.User != refa.User {
+		t.Fatalf("Existing cluster record was overwritten by conflicting registration: %+v", aOrig)
 	}
 	a, err := ConnectInfoGet(&db.Loc{Cluster: "state_test_cluster1", Name: "state_test_db1"}, db.Master)
 	test.CheckFail(err, t)
@@ -907,6 +934,16 @@ func TestClusterInfo(t *testing.T) {
 		t.FailNow()
 	}
 
+	// cluster1 is referenced by the active registration/state row inserted
+	// above, so deletion must be refused with ErrClusterInUse.
+	err = DeleteClusterInfo("state_test_cluster1")
+	if !errors.Is(err, ErrClusterInUse) {
+		t.Fatalf("Expected ErrClusterInUse while table registration references the cluster, got: %v", err)
+	}
+
+	// Once the referencing registration is removed the cluster can be deleted,
+	// and deleting it again is an idempotent no-op.
+	execSQL(t, "DELETE FROM registrations WHERE cluster='state_test_cluster1'")
 	err = DeleteClusterInfo("state_test_cluster1")
 	test.CheckFail(err, t)
 	err = DeleteClusterInfo("state_test_cluster1")

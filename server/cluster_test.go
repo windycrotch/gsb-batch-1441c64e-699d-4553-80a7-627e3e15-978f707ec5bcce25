@@ -135,7 +135,31 @@ func TestClusterInfoAddDelCommands(t *testing.T) {
 	}
 
 	clusterRequest(add, http.StatusOK, t)
-	clusterRequest(add, http.StatusInternalServerError, t)
+	// Re-registering with identical host/port/user is idempotent success and
+	// must not change the record count.
+	clusterRequest(add, http.StatusOK, t)
+
+	// Re-registering the same name with different coordinates is a conflict
+	// and must not overwrite the existing record.
+	conflict := add
+	conflict.Host = "different_host"
+	clusterRequest(conflict, http.StatusConflict, t)
+
+	conflict = add
+	conflict.Port = 3306
+	clusterRequest(conflict, http.StatusConflict, t)
+
+	conflict = add
+	conflict.User = "different_user"
+	clusterRequest(conflict, http.StatusConflict, t)
+
+	// The original registration must still be in place with its coordinates.
+	rows, err := state.GetClusterInfo("WHERE name=?", "test_cluster_name1")
+	test.CheckFail(err, t)
+	require.Len(t, rows, 1)
+	require.Equal(t, "localhost", rows[0].Host)
+	require.Equal(t, uint16(0), rows[0].Port)
+	require.Equal(t, "ttt_usr1", rows[0].User)
 
 	del := clusterInfoReq{
 		Cmd:  "del",
@@ -143,6 +167,7 @@ func TestClusterInfoAddDelCommands(t *testing.T) {
 	}
 
 	clusterRequest(del, http.StatusOK, t)
+	// Deleting an already absent cluster is idempotent.
 	clusterRequest(del, http.StatusOK, t)
 }
 

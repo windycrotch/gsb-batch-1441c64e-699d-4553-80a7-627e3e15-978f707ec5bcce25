@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/uber/storagetapper/log"
 	"github.com/uber/storagetapper/state"
@@ -34,10 +35,27 @@ import (
 var server *http.Server
 var mutex = sync.Mutex{}
 
+// clusterRequests tracks /cluster requests that are still being processed.
+// Cluster registration and deletion are transactional in the state layer; the
+// shutdown path additionally waits for these handlers so a request in flight
+// while the service stops runs to its commit/rollback outcome instead of being
+// abandoned mid-write.
+var clusterRequests sync.WaitGroup
+
+// trackClusterRequest wraps the /cluster handler and accounts for in-flight
+// lifecycle requests.
+func trackClusterRequest(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterRequests.Add(1)
+		defer clusterRequests.Done()
+		h(w, r)
+	}
+}
+
 func init() {
 	http.HandleFunc("/health", healthCheck)
 	http.HandleFunc("/schema", schemaCmd)
-	http.HandleFunc("/cluster", clusterInfoCmd)
+	http.HandleFunc("/cluster", trackClusterRequest(clusterInfoCmd))
 	http.HandleFunc("/table", tableCmd)
 	http.HandleFunc("/config", configCmd)
 	http.HandleFunc("/", indexCmd)
@@ -68,15 +86,39 @@ func healthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-//Shutdown gracefully stops the server
+// clusterShutdownTimeout bounds the graceful drain of in-flight /cluster
+// requests during shutdown. The state operations themselves are transactional,
+// so even if the deadline is reached the database never holds a half-written
+// cluster record.
+const clusterShutdownTimeout = 30 * time.Second
+
+//Shutdown gracefully stops the server and waits for in-flight cluster
+//registration/deletion/position requests to finish.
 func Shutdown() {
 	mutex.Lock()
-	defer mutex.Unlock()
 	if server == nil {
+		mutex.Unlock()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	log.E(server.Shutdown(ctx))
+	srv := server
 	server = nil
+	mutex.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), clusterShutdownTimeout)
+	defer cancel()
+	log.E(srv.Shutdown(ctx))
+
+	// Explicitly wait for the tracked lifecycle handlers. Server.Shutdown
+	// already drains active connections, but this makes the wait for the
+	// transactional cluster writes deterministic and visible.
+	done := make(chan struct{})
+	go func() {
+		clusterRequests.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		log.Errorf("Timed out waiting for in-flight cluster requests during shutdown: %v", ctx.Err())
+	}
 }

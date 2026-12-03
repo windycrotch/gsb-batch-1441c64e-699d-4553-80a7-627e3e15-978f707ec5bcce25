@@ -63,9 +63,27 @@ func handleClusterPosition(w http.ResponseWriter, name string) error {
 		return err
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
 	_, err = w.Write(b)
 
 	return err
+}
+
+// writeClusterError maps state-layer lifecycle errors to HTTP status codes so
+// that callers get a consistent, readable view of cluster registration,
+// deletion and position queries.
+func writeClusterError(w http.ResponseWriter, cmd, name string, err error) {
+	switch {
+	case errors.Is(err, state.ErrClusterConflict), errors.Is(err, state.ErrClusterInUse):
+		log.Errorf("Cluster http conflict: cmd=%v, name=%v, error=%v", cmd, name, err)
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, sql.ErrNoRows):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		log.Errorf("Cluster http: cmd=%v, name=%v, error=%v", cmd, name, err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func handleClusterListCmd(w http.ResponseWriter, t *clusterInfoReq) error {
@@ -165,7 +183,10 @@ func clusterInfoCmd(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.Cmd == "list" {
-		err = handleClusterListCmd(w, &s)
+		if err = handleClusterListCmd(w, &s); err != nil {
+			writeClusterError(w, s.Cmd, s.Name, err)
+		}
+		return
 	} else if len(s.Name) == 0 {
 		err = errors.New("invalid command. Name cannot be empty")
 	} else if s.Cmd == "add" {
@@ -177,17 +198,15 @@ func clusterInfoCmd(w http.ResponseWriter, r *http.Request) {
 	} else if s.Cmd == "del" {
 		err = state.DeleteClusterInfo(s.Name)
 	} else if s.Cmd == "pos" {
-		err = handleClusterPosition(w, s.Name)
+		if err = handleClusterPosition(w, s.Name); err != nil {
+			writeClusterError(w, s.Cmd, s.Name, err)
+		}
+		return
 	} else {
 		err = errors.New("unknown command (possible commands: add/del)")
 	}
 	if err != nil {
-		if err == sql.ErrNoRows {
-			http.Error(w, err.Error(), http.StatusNotFound)
-		} else {
-			log.Errorf("Cluster http: cmd=%v, name=%v, error=%v", s.Cmd, s.Name, err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
+		writeClusterError(w, s.Cmd, s.Name, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
