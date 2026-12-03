@@ -32,6 +32,9 @@ type Config struct {
 	OAuthSkewSec                      int                `yaml:"oauth_clock_skew_seconds"`
 	OAuthClientEmailAuthorizationFile string             `yaml:"oauth_client_email_authorization_file"`
 	BlobStorage                       blobstorage.Config `yaml:"blob_storage"`
+	// ShutdownGraceSeconds is how long established IMAP sessions may finish
+	// in-flight APPEND/FETCH work during shutdown before being force-closed.
+	ShutdownGraceSeconds int `yaml:"shutdown_grace_seconds"`
 
 	// OrganizationUnitDomains maps an organization unit ID to the mail domains it owns.
 	OrganizationUnitDomains map[string][]string `yaml:"organization_unit_domains"`
@@ -81,12 +84,23 @@ func (c *Config) SetDefaults() {
 	if c.SASLScope == "" {
 		c.SASLScope = SASLScopeAll
 	}
+	if c.ShutdownGraceSeconds <= 0 {
+		c.ShutdownGraceSeconds = DefaultShutdownGraceSeconds
+	}
 }
+
+// DefaultShutdownGraceSeconds is the default window (in seconds) established
+// sessions are given to finish during shutdown.
+const DefaultShutdownGraceSeconds = 30
 
 // Validate checks if the configuration is valid
 func (c *Config) Validate() error {
 	if c.AuthServerURL == "" {
 		return fmt.Errorf("auth_server_url is required")
+	}
+
+	if c.ShutdownGraceSeconds < 0 {
+		return fmt.Errorf("shutdown_grace_seconds must not be negative")
 	}
 
 	// Validate SASL scope

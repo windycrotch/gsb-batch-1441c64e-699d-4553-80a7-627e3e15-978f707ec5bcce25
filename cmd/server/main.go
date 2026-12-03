@@ -4,6 +4,10 @@ import (
 	"flag"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"raven/internal/blobstorage"
 	"raven/internal/conf"
@@ -27,6 +31,8 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to initialize database manager:", err)
 	}
+	// The database is closed only after every session has ended, at the end of
+	// main, so in-flight commands are never cut off from their data.
 	defer func() {
 		if err := dbManager.Close(); err != nil {
 			log.Printf("Error closing database manager: %v", err)
@@ -58,45 +64,45 @@ func main() {
 	// Create IMAP server with S3 storage support
 	imapServer := server.NewIMAPServerWithS3(dbManager, s3Storage)
 
-	// Start plain IMAP (143)
+	// Apply the configurable graceful-shutdown window.
+	if cfg != nil {
+		grace := time.Duration(cfg.ShutdownGraceSeconds) * time.Second
+		imapServer.SetShutdownGracePeriod(grace)
+		log.Printf("Graceful shutdown window: %s", grace)
+	}
+
+	// Handle termination signals by shutting down gracefully: stop accepting,
+	// let in-flight commands finish within the grace window, then force-close.
+	shutdownCh := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
-		ln, err := net.Listen("tcp", SERVER_IP) // #nosec G102 -- Intentionally binding to all interfaces for IMAP server
-		if err != nil {
-			log.Fatal("Failed to start TCP listener:", err)
-		}
-		defer func() {
-			if err := ln.Close(); err != nil {
-				log.Printf("Error closing listener: %v", err)
-			}
-		}()
-
-		log.Printf("Raven SQLite IMAP server running on %s", SERVER_IP)
-		log.Println("Configure your email client with:")
-		log.Println("  Server: localhost (or container IP)")
-		log.Println("  Port: 143")
-
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				log.Println("Accept error:", err)
-				continue
-			}
-
-			log.Printf("New connection from: %s", conn.RemoteAddr())
-			go imapServer.HandleConnection(conn)
-		}
+		sig := <-signalCh
+		log.Printf("Received signal %s; beginning graceful shutdown", sig)
+		close(shutdownCh)
+		imapServer.BeginShutdown()
+		imapServer.WaitForSessions()
+		close(shutdownDone)
 	}()
+
+	// Start plain IMAP (143)
+	ln, err := net.Listen("tcp", SERVER_IP) // #nosec G102 -- Intentionally binding to all interfaces for IMAP server
+	if err != nil {
+		log.Fatal("Failed to start TCP listener:", err)
+	}
+
+	log.Printf("Raven SQLite IMAP server running on %s", SERVER_IP)
+	log.Println("Configure your email client with:")
+	log.Println("  Server: localhost (or container IP)")
+	log.Println("  Port: 143")
 
 	// Start IMAPS (993)
 	lnSSL, err := net.Listen("tcp", SERVER_IP_SSL) // #nosec G102 -- Intentionally binding to all interfaces for IMAPS server
 	if err != nil {
+		_ = ln.Close()
 		log.Fatal("Failed to start SSL TCP listener:", err)
 	}
-	defer func() {
-		if err := lnSSL.Close(); err != nil {
-			log.Printf("Error closing SSL listener: %v", err)
-		}
-	}()
 
 	log.Printf("Raven SQLite IMAPS server running on %s", SERVER_IP_SSL)
 	log.Println("Configure your email client with:")
@@ -104,14 +110,56 @@ func main() {
 	log.Println("  Port: 993")
 	log.Println("  Security: SSL/TLS")
 
+	go acceptLoop(ln, imapServer, false)
+	go acceptLoop(lnSSL, imapServer, true)
+
+	// Wait for a termination signal (or a listener that fails irrecoverably).
+	<-shutdownCh
+
+	// Stop accepting new connections. Closing the listeners makes the accept
+	// loops return, and HandleConnection refuses anything already accepted.
+	_ = ln.Close()
+	_ = lnSSL.Close()
+
+	// Wait for the sessions to drain (bounded by the grace window) before
+	// returning so the deferred database close runs only after all sessions
+	// have ended.
+	<-shutdownDone
+
+	log.Println("Raven SQLite IMAP server stopped")
+}
+
+// acceptLoop accepts connections until the listener is closed.
+func acceptLoop(ln net.Listener, imapServer *server.IMAPServer, ssl bool) {
 	for {
-		conn, err := lnSSL.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
+			if imapServer.IsShuttingDown() {
+				return
+			}
 			log.Println("Accept error:", err)
 			continue
 		}
 
-		log.Printf("New SSL connection from: %s", conn.RemoteAddr())
-		go imapServer.HandleSSLConnection(conn)
+		if imapServer.IsShuttingDown() {
+			// Shutdown started between Accept returning and serving the
+			// connection. For plain IMAP, HandleConnection answers BYE then
+			// closes. For implicit TLS the client has not handshaken yet, so
+			// just close it.
+			if ssl {
+				_ = conn.Close()
+			} else {
+				go imapServer.HandleConnection(conn)
+			}
+			continue
+		}
+
+		if ssl {
+			log.Printf("New SSL connection from: %s", conn.RemoteAddr())
+			go imapServer.HandleSSLConnection(conn)
+		} else {
+			log.Printf("New connection from: %s", conn.RemoteAddr())
+			go imapServer.HandleConnection(conn)
+		}
 	}
 }

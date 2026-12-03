@@ -128,6 +128,8 @@ You can see an [example raven.yaml](../config/raven.yaml) for your reference. Up
 
 `organization_unit_domains` maps each organization unit ID to the list of mail domains it owns. Raven uses it to accept mail for a domain, to check the domain at login, and to address group members. An organization unit's handle is not used as its domain. The socketmap and delivery services read this mapping from the same `raven.yaml`, so mount it into their containers too.
 
+`shutdown_grace_seconds` controls graceful shutdown (default `30`, must be >= 0). On `SIGTERM`/`SIGINT` the IMAP server stops accepting new connections, lets established sessions finish in-flight `APPEND`/`FETCH` work for that many seconds, and then force-closes any session still busy. Commands that arrive during the window get a `* BYE` response instead of a silent disconnect; commands that finish inside the window still get their normal tagged `OK`. The database connection is closed only after all sessions have ended.
+
 
 ### Delivery Service Configuration File (`delivery.yaml`)
 

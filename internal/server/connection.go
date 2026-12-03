@@ -17,20 +17,56 @@ import (
 	"raven/internal/server/uid"
 )
 
+const commandReadTimeout = 30 * time.Minute
+
 func handleClient(s *IMAPServer, conn net.Conn, state *models.ClientState) {
 	// Use buffered reader to properly handle command lines and literal data
 	reader := bufio.NewReader(conn)
+	state.Reader = reader
+	sess := sessionFromConn(conn)
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Minute))
-
-		// Read one line at a time (until CRLF or LF)
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err != io.EOF {
+		var line string
+		// Commands read ahead by IDLE (for example a command pipelined right
+		// after DONE) are executed here, in arrival order, before reading the
+		// connection again.
+		if len(state.PendingLines) > 0 {
+			line = state.PendingLines[0]
+			state.PendingLines = state.PendingLines[1:]
+		} else {
+			// A shutdown that arrives while we are waiting for the next command
+			// wakes the blocking read, and we answer BYE instead of dropping the
+			// connection silently.
+			if sess != nil && sess.isClosing() {
+				endSessionWithBye(s, conn, sess, "server shutting down")
 				return
 			}
-			if line == "" {
+
+			_ = conn.SetReadDeadline(time.Now().Add(commandReadTimeout))
+
+			// Read one line at a time (until CRLF or LF)
+			var err error
+			line, err = reader.ReadString('\n')
+			if err != nil {
+				// The shutdown interrupt sets a deadline in the past. Treat it as a
+				// request to stop rather than a client failure.
+				if sess != nil && sess.isClosing() {
+					endSessionWithBye(s, conn, sess, "server shutting down")
+					return
+				}
+				if err != io.EOF {
+					return
+				}
+				if line == "" {
+					return
+				}
+			}
+
+			// A command that was read from the connection after shutdown began is
+			// a new command, not one that was already in flight: answer BYE rather
+			// than executing it.
+			if sess != nil && sess.isClosing() {
+				endSessionWithBye(s, conn, sess, "server shutting down")
 				return
 			}
 		}
@@ -50,71 +86,118 @@ func handleClient(s *IMAPServer, conn net.Conn, state *models.ClientState) {
 		tag := parts[0]
 		cmd := strings.ToUpper(parts[1])
 
-		switch cmd {
-		case "CAPABILITY":
-			auth.HandleCapability(s, conn, tag, parts, state)
-		case "LOGIN":
-			auth.HandleLogin(s, conn, tag, parts, state)
-		case "AUTHENTICATE":
-			auth.HandleAuthenticate(s, reader, conn, tag, parts, state)
-		case "LIST":
-			mailbox.HandleList(s, conn, tag, parts, state)
-		case "LSUB":
-			mailbox.HandleLsub(s, conn, tag, parts, state)
-		case "CREATE":
-			mailbox.HandleCreate(s, conn, tag, parts, state)
-		case "DELETE":
-			mailbox.HandleDelete(s, conn, tag, parts, state)
-		case "RENAME":
-			mailbox.HandleRename(s, conn, tag, parts, state)
-		case "SELECT", "EXAMINE":
-			selection.HandleSelect(s, conn, tag, parts, state)
-		case "FETCH":
-			message.HandleFetch(s, conn, tag, parts, state)
-		case "SEARCH":
-			message.HandleSearch(s, conn, tag, parts, state)
-		case "STORE":
-			message.HandleStore(s, conn, tag, parts, state)
-		case "COPY":
-			message.HandleCopy(s, conn, tag, parts, state)
-		case "STATUS":
-			mailbox.HandleStatus(s, conn, tag, parts, state)
-		case "UID":
-			uid.HandleUID(s, conn, tag, parts, state)
-		case "IDLE":
-			extension.HandleIdle(s, conn, tag, state)
-		case "NAMESPACE":
-			extension.HandleNamespace(s, conn, tag, parts, state)
-		case "UNSELECT":
-			selection.HandleUnselect(s, conn, tag, parts, state)
-		case "APPEND":
-			message.HandleAppendWithReader(s, reader, conn, tag, parts, line, state)
-		case "NOOP":
-			extension.HandleNoop(s, conn, tag, parts, state)
-		case "CHECK":
-			message.HandleCheck(s, conn, tag, state)
-		case "CLOSE":
-			selection.HandleClose(s, conn, tag, state)
-		case "EXPUNGE":
-			message.HandleExpunge(s, conn, tag, state)
-		case "SUBSCRIBE":
-			mailbox.HandleSubscribe(s, conn, tag, parts, state)
-		case "UNSUBSCRIBE":
-			mailbox.HandleUnsubscribe(s, conn, tag, parts, state)
-		case "LOGOUT":
-			if auth.HandleLogout(s, conn, tag, parts) {
-				return
-			}
-		case "STARTTLS":
-			// Create a client handler wrapper for the auth package
-			clientHandler := func(conn net.Conn, state *models.ClientState) {
-				handleClient(s, conn, state)
-			}
-			auth.HandleStartTLS(s, clientHandler, conn, tag, parts)
-			return
-		default:
-			s.sendResponse(conn, fmt.Sprintf("%s BAD Unknown command: %s", tag, cmd))
+		// Mark that a command is executing. Shutdown must not interrupt it;
+		// it is allowed to finish within the grace window.
+		if sess != nil {
+			sess.setExecuting(true)
 		}
+
+		logout := dispatchCommand(s, conn, reader, state, tag, cmd, parts, line)
+
+		if sess != nil {
+			sess.setExecuting(false)
+		}
+
+		if logout {
+			return
+		}
+
+		// If shutdown began while this command ran, report it now: interrupt
+		// the next read so the loop answers BYE instead of waiting for the
+		// read timeout.
+		if sess != nil && sess.isClosing() {
+			if c := sess.currentConn(); c != nil {
+				_ = c.SetReadDeadline(time.Now())
+			}
+		}
+	}
+}
+
+// dispatchCommand handles one already-parsed command and reports whether the
+// connection should stop.
+func dispatchCommand(s *IMAPServer, conn net.Conn, reader *bufio.Reader, state *models.ClientState, tag, cmd string, parts []string, line string) bool {
+	switch cmd {
+	case "CAPABILITY":
+		auth.HandleCapability(s, conn, tag, parts, state)
+	case "LOGIN":
+		auth.HandleLogin(s, conn, tag, parts, state)
+	case "AUTHENTICATE":
+		auth.HandleAuthenticate(s, reader, conn, tag, parts, state)
+	case "LIST":
+		mailbox.HandleList(s, conn, tag, parts, state)
+	case "LSUB":
+		mailbox.HandleLsub(s, conn, tag, parts, state)
+	case "CREATE":
+		mailbox.HandleCreate(s, conn, tag, parts, state)
+	case "DELETE":
+		mailbox.HandleDelete(s, conn, tag, parts, state)
+	case "RENAME":
+		mailbox.HandleRename(s, conn, tag, parts, state)
+	case "SELECT", "EXAMINE":
+		selection.HandleSelect(s, conn, tag, parts, state)
+	case "FETCH":
+		message.HandleFetch(s, conn, tag, parts, state)
+	case "SEARCH":
+		message.HandleSearch(s, conn, tag, parts, state)
+	case "STORE":
+		message.HandleStore(s, conn, tag, parts, state)
+	case "COPY":
+		message.HandleCopy(s, conn, tag, parts, state)
+	case "STATUS":
+		mailbox.HandleStatus(s, conn, tag, parts, state)
+	case "UID":
+		uid.HandleUID(s, conn, tag, parts, state)
+	case "IDLE":
+		extension.HandleIdle(s, conn, tag, state)
+	case "NAMESPACE":
+		extension.HandleNamespace(s, conn, tag, parts, state)
+	case "UNSELECT":
+		selection.HandleUnselect(s, conn, tag, parts, state)
+	case "APPEND":
+		message.HandleAppendWithReader(s, reader, conn, tag, parts, line, state)
+	case "NOOP":
+		extension.HandleNoop(s, conn, tag, parts, state)
+	case "CHECK":
+		message.HandleCheck(s, conn, tag, state)
+	case "CLOSE":
+		selection.HandleClose(s, conn, tag, state)
+	case "EXPUNGE":
+		message.HandleExpunge(s, conn, tag, state)
+	case "SUBSCRIBE":
+		mailbox.HandleSubscribe(s, conn, tag, parts, state)
+	case "UNSUBSCRIBE":
+		mailbox.HandleUnsubscribe(s, conn, tag, parts, state)
+	case "LOGOUT":
+		if auth.HandleLogout(s, conn, tag, parts) {
+			return true
+		}
+	case "STARTTLS":
+		// Create a client handler wrapper for the auth package
+		clientHandler := func(conn net.Conn, state *models.ClientState) {
+			handleClient(s, conn, state)
+		}
+		auth.HandleStartTLS(s, clientHandler, conn, tag, parts)
+		return true
+	default:
+		s.sendResponse(conn, fmt.Sprintf("%s BAD Unknown command: %s", tag, cmd))
+	}
+	return false
+}
+
+// endSessionWithBye sends the untagged BYE that tells the client why the
+// connection is going away, once per session, and closes it.
+func endSessionWithBye(s *IMAPServer, conn net.Conn, sess *Session, reason string) {
+	sess.setReason(reason)
+	if !sess.ByeSent() {
+		// IDLE (or another path) may already have told the client why it is
+		// going away; sending BYE twice would confuse the client.
+		sess.MarkByeSent()
+		sess.Write(fmt.Sprintf("* BYE %s", reason))
+	}
+	if c := sess.currentConn(); c != nil {
+		_ = c.Close()
+	} else {
+		_ = conn.Close()
 	}
 }
 
@@ -127,7 +210,9 @@ func (s *IMAPServer) sendResponse(conn net.Conn, response string) {
 	// Sanitize response for logging to avoid printing large message bodies
 	logResponse := s.sanitizeResponseForLogging(response)
 	fmt.Printf("Server: %s\n", logResponse)
-	_, _ = conn.Write([]byte(response + "\r\n"))
+	// All writes go through the session when there is one, which serializes
+	// them against concurrent IDLE pushes.
+	writeSessionResponse(conn, response)
 }
 
 // sanitizeCommandForLogging keeps credentials out of the log. LOGIN carries a password and

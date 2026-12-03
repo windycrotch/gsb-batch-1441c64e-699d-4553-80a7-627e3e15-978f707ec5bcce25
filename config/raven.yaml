@@ -36,6 +36,13 @@ oauth_client_email_authorization_file: "./config/oauth_client_email_authorizatio
 # - all: Apply SASL to all connection types (maximum security)
 sasl_scope: "all"
 
+# Graceful shutdown window for IMAP sessions.
+# On SIGTERM/SIGINT the server stops accepting new connections and lets
+# established sessions finish in-flight APPEND/FETCH work for this many
+# seconds. Sessions still busy after the window are force-closed. Must be >= 0.
+# Default: 30
+shutdown_grace_seconds: 30
+
 # S3-Compatible Blob Storage Configuration
 blob_storage:
   enabled: true

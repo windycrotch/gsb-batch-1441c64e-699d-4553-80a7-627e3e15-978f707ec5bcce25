@@ -510,3 +510,30 @@ func TestLoadConfig_DomainUnderTwoOrganizationUnits(t *testing.T) {
 		t.Fatal("Expected an error for a domain listed under two organization units, got nil")
 	}
 }
+
+func TestLoadConfig_ShutdownGraceSecondsDefault(t *testing.T) {
+	cfg, err := loadConfigFrom(t, "auth_server_url: https://auth.example.com\n")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ShutdownGraceSeconds != DefaultShutdownGraceSeconds {
+		t.Errorf("ShutdownGraceSeconds = %d, want default %d", cfg.ShutdownGraceSeconds, DefaultShutdownGraceSeconds)
+	}
+}
+
+func TestLoadConfig_ShutdownGraceSecondsConfigured(t *testing.T) {
+	cfg, err := loadConfigFrom(t, "auth_server_url: https://auth.example.com\nshutdown_grace_seconds: 120\n")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.ShutdownGraceSeconds != 120 {
+		t.Errorf("ShutdownGraceSeconds = %d, want 120", cfg.ShutdownGraceSeconds)
+	}
+}
+
+func TestValidate_RejectsNegativeShutdownGrace(t *testing.T) {
+	cfg := &Config{AuthServerURL: "https://auth.example.com", ShutdownGraceSeconds: -1, SASLScope: SASLScopeAll}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for negative shutdown_grace_seconds")
+	}
+}

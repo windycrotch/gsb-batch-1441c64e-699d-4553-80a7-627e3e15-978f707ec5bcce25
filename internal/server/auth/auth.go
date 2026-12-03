@@ -416,7 +416,16 @@ func HandleStartTLS(deps ServerDeps, clientHandler ClientHandler, conn net.Conn,
 	// RFC 3501: Send OK response before starting TLS negotiation
 	deps.SendResponse(conn, fmt.Sprintf("%s OK Begin TLS negotiation now", tag))
 
-	tlsConn := tls.Server(conn, tlsConfig)
+	// Wrap the underlying connection in TLS. Use the raw connection beneath a
+	// session wrapper so the resulting TLS connection does not nest another
+	// session wrapper: nested wrappers would take the session write lock twice
+	// for a single response and deadlock. The session is rebound to the TLS
+	// connection below, so writes stay serialized.
+	baseConn := conn
+	if carrier, ok := conn.(interface{ UnwrapSession() net.Conn }); ok {
+		baseConn = carrier.UnwrapSession()
+	}
+	tlsConn := tls.Server(baseConn, tlsConfig)
 
 	// Explicitly perform TLS handshake
 	if err := tlsConn.Handshake(); err != nil {
@@ -425,9 +434,25 @@ func HandleStartTLS(deps ServerDeps, clientHandler ClientHandler, conn net.Conn,
 		return
 	}
 
+	// If this connection belongs to a session, keep the session attached to
+	// the upgraded connection so writes stay serialized and shutdown still
+	// reaches it.
+	if carrier, ok := conn.(SessionBinder); ok {
+		bound := carrier.RebindSession(tlsConn)
+		clientHandler(bound, &models.ClientState{})
+		return
+	}
+
 	// RFC 3501: Client MUST discard cached server capabilities after STARTTLS
 	// Restart handler with upgraded TLS connection and fresh state
 	clientHandler(tlsConn, &models.ClientState{})
+}
+
+// SessionBinder lets the server package rebind an upgraded (TLS) connection to
+// the same session after STARTTLS, without the auth package importing server
+// internals.
+type SessionBinder interface {
+	RebindSession(conn net.Conn) net.Conn
 }
 
 // ===== LOGOUT =====
@@ -706,9 +731,14 @@ func getEnvOrDefault(key, defaultValue string) string {
 // ===== HANDLE SSL CONNECTION =====
 
 func HandleSSLConnection(clientHandler ClientHandler, conn net.Conn) {
-	certPath := "/certs/fullchain.pem"
-	keyPath := "/certs/privkey.pem"
+	HandleSSLConnectionWithCerts(clientHandler, conn, "/certs/fullchain.pem", "/certs/privkey.pem")
+}
 
+// HandleSSLConnectionWithCerts performs the implicit TLS handshake with the
+// given certificate, then hands the TLS connection to clientHandler. The
+// server uses this so port 993 serves the same certificate the server was
+// configured with.
+func HandleSSLConnectionWithCerts(clientHandler ClientHandler, conn net.Conn, certPath, keyPath string) {
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		log.Printf("Failed to load TLS cert/key: %v", err)
