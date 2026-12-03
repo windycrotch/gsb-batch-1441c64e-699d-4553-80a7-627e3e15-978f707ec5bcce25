@@ -138,34 +138,37 @@ type stringargs []string
 type intargs []int
 
 type indexClient struct {
-	gtmCtx             *gtm.OpCtxMulti
-	config             *configOptions
-	mongo              *mongo.Client
-	mongoWriter        *mongo.Client
-	mongoConfig        *mongo.Client
-	bulk               *elastic.BulkProcessor
-	bulkStats          *elastic.BulkProcessor
-	client             *elastic.Client
-	hsc                *httpServerCtx
-	fileWg             *sync.WaitGroup
-	indexWg            *sync.WaitGroup
-	processWg          *sync.WaitGroup
-	relateWg           *sync.WaitGroup
-	opsConsumed        chan bool
-	closeC             chan bool
-	doneC              chan int
-	enabled            bool
-	lastTs             primitive.Timestamp
-	lastTsSaved        primitive.Timestamp
-	tokens             bson.M
-	indexC             chan *gtm.Op
-	processC           chan *gtm.Op
-	fileC              chan *gtm.Op
-	relateC            chan *gtm.Op
-	filter             gtm.OpFilter
-	statusReqC         chan *statusRequest
-	sigH               *sigHandler
-	oplogTsResolver    oplog.TimestampResolver
+	gtmCtx          *gtm.OpCtxMulti
+	config          *configOptions
+	mongo           *mongo.Client
+	mongoWriter     *mongo.Client
+	mongoConfig     *mongo.Client
+	bulk            *elastic.BulkProcessor
+	bulkStats       *elastic.BulkProcessor
+	client          *elastic.Client
+	hsc             *httpServerCtx
+	fileWg          *sync.WaitGroup
+	indexWg         *sync.WaitGroup
+	processWg       *sync.WaitGroup
+	relateWg        *sync.WaitGroup
+	opsConsumed     chan bool
+	closeC          chan bool
+	doneC           chan int
+	enabled         bool
+	lastTs          primitive.Timestamp
+	lastTsSaved     primitive.Timestamp
+	tokens          bson.M
+	indexC          chan *gtm.Op
+	processC        chan *gtm.Op
+	fileC           chan *gtm.Op
+	relateC         chan *gtm.Op
+	filter          gtm.OpFilter
+	statusReqC      chan *statusRequest
+	sigH            *sigHandler
+	oplogTsResolver oplog.TimestampResolver
+	// shardIDs maps each mongodb client to the index of its shard, so the earliest
+	// timestamp resolver can deduplicate repeated reports from the same shard.
+	shardIDs           map[*mongo.Client]int
 	directReadsPending bool
 	externalShutdown   bool
 	rwmutex            sync.RWMutex
@@ -4721,7 +4724,7 @@ func (ic *indexClient) buildTimestampGen() gtm.TimestampGenerator {
 				tsSource = oplog.TS_SOURCE_OPLOG
 			}
 
-			ts := <-ic.oplogTsResolver.GetResumeTimestamp(candidateTs, tsSource)
+			ts := <-ic.oplogTsResolver.GetResumeTimestamp(ic.shardIDs[client], candidateTs, tsSource)
 			infoLog.Printf("Resuming from timestamp %+v", ts)
 			return ts, nil
 		}
@@ -4913,6 +4916,13 @@ func (ic *indexClient) buildGtmOptions() *gtm.Options {
 func (ic *indexClient) startListen() {
 	config := ic.config
 	conns := ic.buildConnections()
+
+	// map each client to the index of its shard so repeated reports from the same
+	// shard can be deduplicated by the earliest timestamp resolver
+	ic.shardIDs = make(map[*mongo.Client]int, len(conns))
+	for i, conn := range conns {
+		ic.shardIDs[conn] = i
+	}
 
 	if config.ResumeStrategy == timestampResumeStrategy {
 		if config.ResumeFromEarliestTimestamp {
