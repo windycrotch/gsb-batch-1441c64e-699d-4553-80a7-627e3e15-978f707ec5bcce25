@@ -15,8 +15,8 @@ A lightweight, high-performance SOCKS5 proxy server with authentication and grac
 
 - **Lightweight & High Performance**: Powered by Go standard networking with zero-copy stream splicing.
 - **Authentication**: Supports both unauthenticated mode and RFC 1929 username/password authentication.
-- **Robust & Resilient**: Dial timeout protection and automatic connection resource reclamation to avoid leaks.
-- **Graceful Shutdown**: Captures system signals (`SIGINT`/`SIGTERM`) for smooth teardown.
+- **Robust & Resilient**: The client only gets a SOCKS5 success reply after the target TCP dial actually succeeds; a failed or timed-out dial (10s cap) gets a non-zero REP before the client connection is closed. Automatic connection resource reclamation avoids leaks.
+- **Graceful Shutdown**: Captures system signals (`SIGINT`/`SIGTERM`) to stop accepting, promptly interrupt handshaking/dialing connections, and let established relays finish their current stream within a bounded window. Close logs distinguish shutdown-interrupted connections from those that ended normally.
 - **Cross-Platform Packaging**: One-command cross-compilation for major OSes and architectures (Linux, macOS, Windows, ARM, etc.).
 - **Minimal Docker Image**: Multi-stage Alpine build resulting in a compact ~25 MB image.
 
