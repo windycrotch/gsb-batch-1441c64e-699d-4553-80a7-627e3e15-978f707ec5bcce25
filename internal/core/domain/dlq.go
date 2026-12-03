@@ -27,6 +27,21 @@ type RetryResult struct {
 	Retried   int `json:"retried"`
 	Succeeded int `json:"succeeded"`
 	Failed    int `json:"failed"`
+	// Success reports whether every entry the sweep attempted was retried
+	// successfully. It is false whenever at least one entry failed, so the
+	// API can signal a partial sweep instead of reporting it as an overall
+	// success.
+	Success bool `json:"success"`
+	// Failures names the entries that could not be retried and why, so an
+	// operator can cross-check the sweep outcome against the queue.
+	Failures []RetryFailure `json:"failures,omitempty"`
+}
+
+// RetryFailure describes one dead-letter entry whose retry did not succeed.
+// The entry stays in the queue with its failure recorded.
+type RetryFailure struct {
+	ID    string `json:"id"`
+	Error string `json:"error"`
 }
 
 // MarshalJSON/UnmarshalJSON round-trip Operation as its string form so DLQ

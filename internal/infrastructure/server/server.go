@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -10,10 +11,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/emoss08/gtc/internal/core/domain"
 	"github.com/emoss08/gtc/internal/core/ports"
+	"github.com/emoss08/gtc/internal/infrastructure/dlq"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -34,6 +37,10 @@ type Server struct {
 	info       InstanceInfo
 	schema     SchemaHistory
 	stalls     ports.StallReporter
+	// shuttingDown is flipped by BeginShutdown/Stop; while set, DLQ
+	// retry/discard requests are rejected with 503 and never reach the
+	// queue, so a stopping process cannot change dead-letter state.
+	shuttingDown atomic.Bool
 }
 
 // SchemaHistory exposes recently detected DDL changes to the dashboard.
@@ -150,11 +157,77 @@ func (s *Server) handleUI() http.HandlerFunc {
 // Entry IDs contain characters that are awkward in URL paths (the LSN in
 // "meilisearch:0/1A2B3C4"), so retry/discard take the ID in a JSON body.
 
+// BeginShutdown closes the DLQ mutation gate: retry/discard handlers answer
+// 503 from then on, regardless of the queue's state. It is idempotent and is
+// invoked first thing in the FX OnStop hook (and by Stop), so requests that
+// arrive while the process is stopping can neither be accepted nor mutate
+// dead-letter entries. Read endpoints (/dlq list, /readiness, /api/stats)
+// stay available.
+func (s *Server) BeginShutdown() {
+	s.shuttingDown.Store(true)
+}
+
+// writeDLQError encodes a machine-checkable DLQ API error. The stable "code"
+// lets operators and tests distinguish not-found, shutdown and delivery
+// failures without matching on the human-readable message.
+func (s *Server) writeDLQError(w http.ResponseWriter, status int, code, message, id string) {
+	w.Header().Set("Content-Type", "application/json")
+	body := map[string]any{"error": message, "code": code}
+	if id != "" {
+		body["id"] = id
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// rejectDLQDuringShutdown reports whether the mutation gate is closed and
+// writes the 503 response in that case.
+func (s *Server) rejectDLQDuringShutdown(w http.ResponseWriter) bool {
+	if !s.shuttingDown.Load() {
+		return false
+	}
+	s.writeDLQError(w, http.StatusServiceUnavailable, "shutting_down",
+		"service is shutting down; dead-letter retry and discard requests are rejected", "")
+	return true
+}
+
+// classifyDLQRetryError maps a manager Retry/RetryAll failure to an HTTP
+// status and stable code. A missing entry is 404 (the target does not exist);
+// a closed shutdown gate is 503; anything else means the redelivery was
+// attempted and failed (the entry remains queued), so 409.
+func classifyDLQRetryError(err error) (int, string) {
+	switch {
+	case errors.Is(err, dlq.ErrNotFound):
+		return http.StatusNotFound, "not_found"
+	case errors.Is(err, dlq.ErrShuttingDown) || errors.Is(err, domain.ErrShuttingDown):
+		return http.StatusServiceUnavailable, "shutting_down"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusServiceUnavailable, "request_canceled"
+	default:
+		return http.StatusConflict, "retry_failed"
+	}
+}
+
+// classifyDLQDiscardError maps a Discard failure: a missing target is 404,
+// shutdown/cancellation is 503, and a store failure is 500 (the discard did
+// not take effect).
+func classifyDLQDiscardError(err error) (int, string) {
+	switch {
+	case errors.Is(err, dlq.ErrNotFound):
+		return http.StatusNotFound, "not_found"
+	case errors.Is(err, dlq.ErrShuttingDown) || errors.Is(err, domain.ErrShuttingDown):
+		return http.StatusServiceUnavailable, "shutting_down"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusServiceUnavailable, "request_canceled"
+	default:
+		return http.StatusInternalServerError, "discard_failed"
+	}
+}
+
 func (s *Server) handleDLQList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.dlq == nil {
-		w.WriteHeader(http.StatusNotImplemented)
-		_, _ = w.Write([]byte(`{"error":"dead-letter queue is disabled"}`))
+		s.writeDLQError(w, http.StatusNotImplemented, "disabled", "dead-letter queue is disabled", "")
 		return
 	}
 
@@ -167,19 +240,26 @@ func (s *Server) handleDLQList(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := s.dlq.List(r.Context(), limit)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		s.writeDLQError(w, http.StatusInternalServerError, "list_failed", err.Error(), "")
 		return
 	}
-	total, _ := s.dlq.Len(r.Context())
+	// total comes from the same store as the entries so the dashboard's count
+	// and the listed rows never drift after a retry/discard.
+	total, err := s.dlq.Len(r.Context())
+	if err != nil {
+		s.writeDLQError(w, http.StatusInternalServerError, "count_failed", err.Error(), "")
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"total": total, "entries": entries})
 }
 
 func (s *Server) handleDLQRetry(w http.ResponseWriter, r *http.Request) {
+	if s.rejectDLQDuringShutdown(w) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if s.dlq == nil {
-		w.WriteHeader(http.StatusNotImplemented)
-		_, _ = w.Write([]byte(`{"error":"dead-letter queue is disabled"}`))
+		s.writeDLQError(w, http.StatusNotImplemented, "disabled", "dead-letter queue is disabled", "")
 		return
 	}
 
@@ -188,8 +268,7 @@ func (s *Server) handleDLQRetry(w http.ResponseWriter, r *http.Request) {
 		All bool   `json:"all"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"invalid JSON body"}`))
+		s.writeDLQError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body", "")
 		return
 	}
 
@@ -197,29 +276,50 @@ func (s *Server) handleDLQRetry(w http.ResponseWriter, r *http.Request) {
 	case req.All:
 		result, err := s.dlq.RetryAll(r.Context())
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "result": result})
+			status, code := classifyDLQRetryError(err)
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":  err.Error(),
+				"code":   code,
+				"result": result,
+			})
 			return
+		}
+		// A sweep with any failure is a partial result: answer 207
+		// Multi-Status and say so in the body; an all-success sweep is 200
+		// with "success": true. The counts are always present and the
+		// per-item failures name what stayed queued.
+		if result.Failed > 0 {
+			w.WriteHeader(http.StatusMultiStatus)
+		} else {
+			w.WriteHeader(http.StatusOK)
 		}
 		_ = json.NewEncoder(w).Encode(result)
 	case req.ID != "":
 		if err := s.dlq.Retry(r.Context(), req.ID); err != nil {
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			status, code := classifyDLQRetryError(err)
+			s.writeDLQError(w, status, code, err.Error(), req.ID)
 			return
 		}
-		_, _ = w.Write([]byte(`{"status":"retried"}`))
+		// Distinct, checkable success body: the id is echoed and the entry
+		// has been removed from the queue.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "retried",
+			"id":     req.ID,
+		})
 	default:
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"provide {\"id\":\"...\"} or {\"all\":true}"}`))
+		s.writeDLQError(w, http.StatusBadRequest, "bad_request",
+			`provide {"id":"..."} or {"all":true}`, "")
 	}
 }
 
 func (s *Server) handleDLQDiscard(w http.ResponseWriter, r *http.Request) {
+	if s.rejectDLQDuringShutdown(w) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if s.dlq == nil {
-		w.WriteHeader(http.StatusNotImplemented)
-		_, _ = w.Write([]byte(`{"error":"dead-letter queue is disabled"}`))
+		s.writeDLQError(w, http.StatusNotImplemented, "disabled", "dead-letter queue is disabled", "")
 		return
 	}
 
@@ -227,17 +327,20 @@ func (s *Server) handleDLQDiscard(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"provide {\"id\":\"...\"}"}`))
+		s.writeDLQError(w, http.StatusBadRequest, "bad_request", `provide {"id":"..."}`, "")
 		return
 	}
 
 	if err := s.dlq.Discard(r.Context(), req.ID); err != nil {
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		status, code := classifyDLQDiscardError(err)
+		s.writeDLQError(w, status, code, err.Error(), req.ID)
 		return
 	}
-	_, _ = w.Write([]byte(`{"status":"discarded"}`))
+	// Distinct, checkable success body; the entry is gone from the list.
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status": "discarded",
+		"id":     req.ID,
+	})
 }
 
 func (s *Server) handleBackfillStatus(w http.ResponseWriter, r *http.Request) {
@@ -362,6 +465,9 @@ func (s *Server) Start() error {
 
 func (s *Server) Stop(ctx context.Context) error {
 	s.logger.Info("stopping HTTP server")
+	// Close the DLQ mutation gate before the listener shuts down so no
+	// retry/discard can mutate the queue during the stop sequence.
+	s.BeginShutdown()
 	s.sampler.close()
 	return s.httpServer.Shutdown(ctx)
 }

@@ -766,6 +766,24 @@ curl -X POST localhost:8080/dlq/retry   -d '{"all":true}'
 curl -X POST localhost:8080/dlq/discard -d '{"id":"meilisearch:0/1A2B3C4"}'
 ```
 
+Every triage call returns a result you can check against the queue:
+
+- Single retry success: `200 {"status":"retried","id":"..."}`; the entry is
+  removed. Single discard success: `200 {"status":"discarded","id":"..."}`;
+  the entry is removed. A missing target on either call is `404` with
+  `"code":"not_found"`; a retry that reached a still-failing sink is `409`
+  with `"code":"retry_failed"` and the entry stays (its attempt count and
+  error are updated). Error bodies always carry a stable `code`.
+- `POST /dlq/retry {"all":true}` returns `{"retried","succeeded","failed",
+  "success","failures":[{id,error}]}`. An all-success sweep answers `200`
+  with `"success":true`; a partial sweep answers `207 Multi-Status` with
+  `"success":false` and the per-entry failures — it is never reported as an
+  overall success. Entries that failed remain in the list, and `GET /dlq`'s
+  `total` is the store's entry count, so it always matches the listed rows.
+- While the process is stopping, the DLQ mutation gate closes first: retry
+  and discard answer `503 {"code":"shutting_down"}` and no dead-letter entry
+  changes state; `GET /dlq`, `/readiness` and `/api/stats` stay available.
+
 Retries re-deliver the stored (already-transformed) event straight to the
 sink it failed. **Ordering caveat:** if newer changes for the same row have
 flowed since the event was parked, retrying it re-applies the older state —

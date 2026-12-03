@@ -2,6 +2,7 @@ package dlq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,6 +12,11 @@ import (
 	"github.com/emoss08/gtc/internal/core/ports"
 	"github.com/emoss08/gtc/internal/infrastructure/metrics"
 )
+
+// ErrShuttingDown is returned by retry/discard operations accepted before
+// BeginShutdown closed the mutation gate. Once the process is stopping, no
+// dead-letter entry may be changed through the manager.
+var ErrShuttingDown = errors.New("dead-letter manager is shutting down")
 
 // Manager owns the dead-letter queue: it counts repeated failures of the
 // same event per sink, parks poison events once a threshold is reached, and
@@ -26,6 +32,14 @@ type Manager struct {
 	mu       sync.Mutex
 	failures map[string]failureRecord // key: "<sink>:<event_id>"
 	sinks    map[string]domain.Sink   // sink name -> resilience-wrapped sink
+
+	// lifecycleMu guards stopping and the admission of in-flight mutations.
+	// beginMutation takes the read lock (so a stopped gate cannot race an
+	// admission); BeginShutdown takes the write lock to flip the gate and
+	// then waits for every admitted operation's opsWG.Done.
+	lifecycleMu sync.RWMutex
+	stopping    bool
+	opsWG       sync.WaitGroup
 }
 
 type failureRecord struct {
@@ -59,6 +73,49 @@ func NewManager(p ManagerParams) *Manager {
 		failures:     make(map[string]failureRecord),
 		sinks:        make(map[string]domain.Sink),
 	}
+}
+
+// BeginShutdown closes the mutation gate for the rest of the process: later
+// Retry, RetryAll and Discard calls fail with ErrShuttingDown without touching
+// the store, so a service that is stopping can neither accept new triage
+// requests nor change a dead-letter entry. It waits for mutations already
+// admitted to finish (bounded by ctx); the gate is flipped synchronously
+// before that wait, so rejection starts immediately. Idempotent.
+func (m *Manager) BeginShutdown(ctx context.Context) error {
+	m.lifecycleMu.Lock()
+	m.stopping = true
+	m.lifecycleMu.Unlock()
+
+	finished := make(chan struct{})
+	go func() {
+		m.opsWG.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ShuttingDown reports whether the mutation gate is closed.
+func (m *Manager) ShuttingDown() bool {
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	return m.stopping
+}
+
+// beginMutation admits one retry/discard operation. A nil error means the
+// caller must call m.opsWG.Done() when the operation finishes.
+func (m *Manager) beginMutation() error {
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	if m.stopping {
+		return ErrShuttingDown
+	}
+	m.opsWG.Add(1)
+	return nil
 }
 
 // WrapSink decorates a (resilience-wrapped) sink with dead-lettering and
@@ -168,6 +225,11 @@ func (m *Manager) Len(ctx context.Context) (int64, error) {
 }
 
 func (m *Manager) Retry(ctx context.Context, id string) error {
+	if err := m.beginMutation(); err != nil {
+		return err
+	}
+	defer m.opsWG.Done()
+
 	entry, err := m.store.Get(ctx, id)
 	if err != nil {
 		return err
@@ -207,6 +269,11 @@ func (m *Manager) Retry(ctx context.Context, id string) error {
 }
 
 func (m *Manager) RetryAll(ctx context.Context) (domain.RetryResult, error) {
+	if err := m.beginMutation(); err != nil {
+		return domain.RetryResult{}, err
+	}
+	defer m.opsWG.Done()
+
 	entries, err := m.store.List(ctx, 0)
 	if err != nil {
 		return domain.RetryResult{}, err
@@ -220,14 +287,30 @@ func (m *Manager) RetryAll(ctx context.Context) (domain.RetryResult, error) {
 		result.Retried++
 		if err := m.Retry(ctx, entry.ID); err != nil {
 			result.Failed++
+			result.Failures = append(result.Failures, domain.RetryFailure{
+				ID:    entry.ID,
+				Error: err.Error(),
+			})
+			// The gate closed mid-sweep (shutdown started): stop issuing
+			// retries and surface the rejection together with the counts.
+			if errors.Is(err, ErrShuttingDown) {
+				result.Success = false
+				return result, err
+			}
 		} else {
 			result.Succeeded++
 		}
 	}
+	result.Success = result.Failed == 0
 	return result, nil
 }
 
 func (m *Manager) Discard(ctx context.Context, id string) error {
+	if err := m.beginMutation(); err != nil {
+		return err
+	}
+	defer m.opsWG.Done()
+
 	if err := m.store.Remove(ctx, id); err != nil {
 		return err
 	}

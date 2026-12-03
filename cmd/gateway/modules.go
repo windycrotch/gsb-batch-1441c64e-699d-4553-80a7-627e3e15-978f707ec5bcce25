@@ -461,6 +461,7 @@ func run(
 	registry ports.SinkRegistry,
 	reader *wal.Reader,
 	coordinator *backfill.Coordinator,
+	dlqManager *dlq.Manager,
 	logger *slog.Logger,
 ) {
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -499,6 +500,19 @@ func run(
 				stopMonitor()
 			}
 			cancel()
+
+			// Close the dead-letter mutation gate first: from this point on
+			// the HTTP handlers reject retry/discard with 503 and the manager
+			// refuses the operations too, so the stopping process cannot
+			// accept a triage request or change a dead-letter entry. The
+			// manager drain waits for mutations already in flight.
+			srv.BeginShutdown()
+			if dlqManager != nil {
+				if err := dlqManager.BeginShutdown(ctx); err != nil {
+					logger.Warn("dead-letter shutdown drain did not finish in time",
+						slog.String("error", err.Error()))
+				}
+			}
 
 			err := svc.Stop(ctx)
 			if srvErr := srv.Stop(ctx); srvErr != nil {
