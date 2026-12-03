@@ -46,6 +46,14 @@ import (
 	"github.com/greenbone/opensight-notification-service/pkg/web/origincontroller"
 )
 
+const (
+	// notificationServiceShutdownTimeout bounds the shutdown cleanup of the notification
+	// service, so that the process can always exit.
+	notificationServiceShutdownTimeout = 10 * time.Second
+	// httpShutdownTimeout bounds the graceful shutdown of the HTTP server.
+	httpShutdownTimeout = 10 * time.Second
+)
+
 func main() {
 	var cfg config.Config
 	// Note: secrets can be passed directly by env var or via file
@@ -213,10 +221,25 @@ func run(config config.Config) error {
 
 	<-ctx.Done()
 	log.Info().Msg("Received signal. Shutting down")
-	err = srv.Shutdown(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to shut down error: %w", err)
+
+	// Stop the scheduler so no further notifications are created by scheduled jobs.
+	if err := scheduler.Shutdown(); err != nil {
+		log.Error().Err(err).Msg("Failed to shut down scheduler")
 	}
+
+	// Stop the HTTP server so no new notifications are accepted. Use a fresh context, as
+	// the signal context is already cancelled at this point.
+	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer httpShutdownCancel()
+	if err := srv.Shutdown(httpShutdownCtx); err != nil {
+		return fmt.Errorf("failed to shut down http server: %w", err)
+	}
+
+	// Stop accepting new forwarding retries and report the remaining pending retries as
+	// not completed before the process exits. This is bounded, so the process can always exit.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), notificationServiceShutdownTimeout)
+	defer shutdownCancel()
+	notificationService.Shutdown(shutdownCtx)
 
 	return nil
 }
