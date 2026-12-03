@@ -11,6 +11,7 @@ import (
 	"github.com/RealZimboGuy/gopherflow/internal/engine"
 	"github.com/RealZimboGuy/gopherflow/internal/migrations"
 	"github.com/RealZimboGuy/gopherflow/internal/repository"
+	"github.com/RealZimboGuy/gopherflow/internal/util"
 	"github.com/RealZimboGuy/gopherflow/pkg/gopherflow/core"
 	"github.com/RealZimboGuy/gopherflow/pkg/gopherflow/domain"
 	"github.com/RealZimboGuy/gopherflow/pkg/gopherflow/models"
@@ -48,7 +49,7 @@ func newRealController(t *testing.T) *realController {
 	if err != nil {
 		t.Fatalf("iofs source: %v", err)
 	}
-	m, err := migrate.NewWithSourceInstance("iofs", source, "sqlite://"+dsn)
+	m, err := migrate.NewWithSourceInstance("iofs", source, util.SqliteMigrateURL(dsn))
 	if err != nil {
 		t.Fatalf("migrate init: %v", err)
 	}

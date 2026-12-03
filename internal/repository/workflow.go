@@ -2,6 +2,7 @@ package repository
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/RealZimboGuy/gopherflow/internal/config"
@@ -332,6 +333,34 @@ func (r *WorkflowRepository) SaveWorkflowVariablesAndTouch(id int64, vars string
 	return err
 }
 
+// ErrWorkflowChanged means a modified-guarded write matched no row: the workflow
+// was claimed, repaired or changed by someone else after the caller read it.
+var ErrWorkflowChanged = errors.New("workflow changed since it was read")
+
+// SaveWorkflowVariablesIfCurrent updates state_vars (and touches modified) only
+// while the row still carries expectedModified. It is the write behind a manual
+// state-var change, so a change that races a claim or a repair fails with
+// ErrWorkflowChanged instead of silently overwriting the winner.
+func (r *WorkflowRepository) SaveWorkflowVariablesIfCurrent(id int64, vars string, expectedModified time.Time) error {
+	query := `
+		UPDATE workflow
+		SET state_vars = ` + placeholder(1) + `, modified = ` + nowFunc(r.clock) + `
+		WHERE id = ` + placeholder(2) + ` AND modified = ` + placeholder(3) + `
+	`
+	result, err := r.db.Exec(query, vars, id, formatDateInDatabase(expectedModified))
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrWorkflowChanged
+	}
+	return nil
+}
+
 func (r *WorkflowRepository) UpdateNextActivationSpecific(id int64, next time.Time) error {
 	query := `
 		UPDATE workflow
@@ -586,6 +615,48 @@ func (r *WorkflowRepository) LockWorkflowByModified(id int64, modified time.Time
 		return false
 	}
 	return rowsAffected == 1
+}
+
+// RepairStuckWorkflow atomically reclaims a workflow whose holder stopped
+// heart-beating. It is the single write behind the repair service, so repair
+// cannot interleave with a claim or a manual change:
+//
+//   - the modified guard makes a reclaim of a row version another writer already
+//     moved match nothing, so it never touches a workflow a node re-held or a
+//     person changed;
+//   - the executor_id IS NOT NULL guard requires the row to still be held. The
+//     reclaim clears the executor in the same statement, so repeating it (even
+//     against a clock whose timestamp resolution collapses two updates to the
+//     same modified value) can never match twice: duplicate repairs have no
+//     duplicate side effects;
+//   - the status guard keeps a worker that finished the row and a manual change
+//     that moved it to LOCK from being touched again. IN_PROGRESS is included
+//     because a crash between rescheduling a run and clearing the executor id
+//     leaves the row IN_PROGRESS while still carrying that holder;
+//   - the row is handed back in one statement as IN_PROGRESS with no executor and
+//     due immediately, so there is no window in which history says REPAIRED while
+//     an old executor still holds the row.
+//
+// FindStuckWorkflows only returns rows whose holder's heartbeat is dead, so an
+// unheld, normally scheduled IN_PROGRESS row (executor_id NULL) never reaches here.
+//
+// It reports whether this call performed the reclaim.
+func (r *WorkflowRepository) RepairStuckWorkflow(id int64, modified time.Time) bool {
+	query := `
+		UPDATE workflow
+		SET status = 'IN_PROGRESS', executor_id = NULL,
+		    next_activation = ` + nowFunc(r.clock) + `, modified = ` + nowFunc(r.clock) + `
+		WHERE id = ` + placeholder(1) + ` AND modified = ` + placeholder(2) + `
+		  AND executor_id IS NOT NULL
+		  AND status IN ` + heldStatuses + `
+	`
+	result, err := r.db.Exec(query, id, formatDateInDatabase(modified))
+	if err != nil {
+		slog.Error("Failed to repair stuck workflow", "error", err, "id", id)
+		return false
+	}
+	n, err := result.RowsAffected()
+	return err == nil && n == 1
 }
 
 // heldStatuses are the statuses a row can be in while a worker holds it.

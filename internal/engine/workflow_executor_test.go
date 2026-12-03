@@ -30,6 +30,7 @@ type MockWorkflowRepo struct {
 	MarkWorkflowAsScheduledForExecutionFunc       func(id int64, executorId int64, modified time.Time) bool
 	FindStuckWorkflowsFunc                        func(minutesRepair string, executorGroup string, limit int) (*[]domain.Workflow, error)
 	LockWorkflowByModifiedFunc                    func(id int64, modified time.Time) bool
+	RepairStuckWorkflowFunc                       func(id int64, modified time.Time) bool
 	FindHeldByExecutorFunc                        func(executorID int64, cutoff time.Time, limit int) (*[]domain.Workflow, error)
 	ReleaseHeldWorkflowFunc                       func(id int64, executorID int64, modified time.Time) bool
 }
@@ -142,6 +143,12 @@ func (m *MockWorkflowRepo) LockWorkflowByModified(id int64, modified time.Time) 
 	}
 	return true
 }
+func (m *MockWorkflowRepo) RepairStuckWorkflow(id int64, modified time.Time) bool {
+	if m.RepairStuckWorkflowFunc != nil {
+		return m.RepairStuckWorkflowFunc(id, modified)
+	}
+	return false
+}
 func (m *MockWorkflowRepo) SearchWorkflows(req models.SearchWorkflowRequest) (*[]domain.Workflow, error) {
 	return nil, nil
 }
@@ -155,6 +162,9 @@ func (m *MockWorkflowRepo) GetDefinitionStateOverview(workflowType string) ([]re
 }
 func (m *MockWorkflowRepo) FindByExternalId(id string) (*domain.Workflow, error)      { return nil, nil }
 func (m *MockWorkflowRepo) SaveWorkflowVariablesAndTouch(id int64, vars string) error { return nil }
+func (m *MockWorkflowRepo) SaveWorkflowVariablesIfCurrent(id int64, vars string, expectedModified time.Time) error {
+	return nil
+}
 
 // MockWorkflowActionRepo
 type MockWorkflowActionRepo struct {

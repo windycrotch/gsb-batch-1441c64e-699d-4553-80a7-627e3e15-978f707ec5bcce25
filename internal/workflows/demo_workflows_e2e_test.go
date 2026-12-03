@@ -36,6 +36,10 @@ func (r *stubRepo) SaveWorkflowVariablesAndTouch(_ int64, vars string) error {
 	r.vars = vars
 	return nil
 }
+func (r *stubRepo) SaveWorkflowVariablesIfCurrent(_ int64, vars string, _ time.Time) error {
+	r.vars = vars
+	return nil
+}
 func (r *stubRepo) WakeParentWorkflow(_ int64) error { r.wakeCalls++; return nil }
 func (r *stubRepo) Save(wf *domain.Workflow) (int64, error) {
 	r.saved = append(r.saved, wf)
@@ -63,6 +67,7 @@ func (r *stubRepo) FindStuckWorkflows(_ string, _ string, _ int) (*[]domain.Work
 	return nil, nil
 }
 func (r *stubRepo) LockWorkflowByModified(_ int64, _ time.Time) bool { return true }
+func (r *stubRepo) RepairStuckWorkflow(_ int64, _ time.Time) bool    { return false }
 func (r *stubRepo) FindHeldByExecutor(_ int64, _ time.Time, _ int) (*[]domain.Workflow, error) {
 	return nil, nil
 }

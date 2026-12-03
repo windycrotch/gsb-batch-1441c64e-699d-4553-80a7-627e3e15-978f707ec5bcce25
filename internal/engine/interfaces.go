@@ -27,6 +27,7 @@ type WorkflowRepo interface {
 	MarkWorkflowAsScheduledForExecution(id int64, executorId int64, modified time.Time) bool
 	FindStuckWorkflows(minutesRepair string, executorGroup string, limit int) (*[]domain.Workflow, error)
 	LockWorkflowByModified(id int64, modified time.Time) bool
+	RepairStuckWorkflow(id int64, modified time.Time) bool
 	FindHeldByExecutor(executorID int64, cutoff time.Time, limit int) (*[]domain.Workflow, error)
 	ReleaseHeldWorkflow(id int64, executorID int64, modified time.Time) bool
 	SearchWorkflows(req models.SearchWorkflowRequest) (*[]domain.Workflow, error)
@@ -36,6 +37,7 @@ type WorkflowRepo interface {
 	GetDefinitionStateOverview(workflowType string) ([]repository.DefinitionStateRow, error)
 	FindByExternalId(id string) (*domain.Workflow, error)
 	SaveWorkflowVariablesAndTouch(id int64, vars string) error
+	SaveWorkflowVariablesIfCurrent(id int64, vars string, expectedModified time.Time) error
 	FindExecutingByExecutors(executorIDs []int64, limit int) (*[]domain.Workflow, error)
 	GetOverdueSummary() (count int, oldest sql.NullTime, err error)
 }

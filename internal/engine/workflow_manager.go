@@ -134,6 +134,52 @@ func NewWorkflowManager(workflowRepo WorkflowRepo, workflowActionRepo WorkflowAc
 	}
 }
 
+// ExecutorID returns the id this node registered under, or 0 before registration.
+// It lets tests and tooling attribute a claim or repair to the node that made it.
+func (wm *WorkflowManager) ExecutorID() int64 {
+	return wm.executorID
+}
+
+// SetExecutorIDForTest assigns an executor identity without running the full
+// registration path, so tests can stand up several nodes over one database and
+// attribute claims to distinct executors. Not for production code.
+func (wm *WorkflowManager) SetExecutorIDForTest(id int64) {
+	wm.executorID = id
+}
+
+// PollOnceForTest runs one scheduler poll, the same method the engine ticker
+// drives, without starting the background engine. It lets multi-node tests
+// exercise the real claim path deterministically. Not for production code.
+func (wm *WorkflowManager) PollOnceForTest(ctx context.Context) {
+	ensureWorkflowQueueForTest(16)
+	wm.pollAndRunWorkflows(ctx)
+}
+
+// RepairPassForTest runs one repair pass, the same method the repair ticker
+// drives, without starting the background service. Not for production code.
+func (wm *WorkflowManager) RepairPassForTest(ctx context.Context) {
+	wm.repairStuckWorkflows(ctx)
+}
+
+// ReleaseOrphansForTest runs one orphan release pass with the given age
+// threshold, the same method the orphan ticker drives. Not for production code.
+func (wm *WorkflowManager) ReleaseOrphansForTest(ctx context.Context, releaseAfter time.Duration) int {
+	return wm.releaseOrphans(ctx, releaseAfter)
+}
+
+// HoldForTest records a workflow as in flight on this node, exactly as the poll
+// loop does before a claim, so orphan tests can distinguish a running long task
+// from a stranded row. Not for production code.
+func (wm *WorkflowManager) HoldForTest(id int64) { wm.hold(id) }
+
+// ensureWorkflowQueueForTest lazily creates the package queue for tests that
+// drive a poll without StartEngine (which normally owns its creation).
+func ensureWorkflowQueueForTest(size int) {
+	if workflowQueue == nil {
+		workflowQueue = make(chan core.Workflow, size)
+	}
+}
+
 // StartEngine starts polling for new workflows at the given interval
 func (wm *WorkflowManager) StartEngine(ctx context.Context, pollInterval time.Duration) {
 	ticker := time.NewTicker(pollInterval)
@@ -182,7 +228,10 @@ func (wm *WorkflowManager) StartEngine(ctx context.Context, pollInterval time.Du
 }
 
 // responsible for finding workflows that might have crashed half way and waking them up again
-// these workflows will be in a state of SCHEDULED or EXECUTING and the executor will be last active more than 5 minutes ago
+// these workflows will be in a state of SCHEDULED or EXECUTING and the executor will be last active more than the
+// configured repair interval ago. Reclaiming is a single guarded UPDATE, so it is mutually exclusive with a claim
+// (MarkWorkflowAsScheduledForExecution) and with a manual change (LockWorkflowByModified): only one of them can win
+// a given row version, and a workflow another node has re-held or a person has changed is never touched again.
 func startWorkflowRepairService(ctx context.Context, wm *WorkflowManager) {
 	dur, _ := time.ParseDuration(config.GetSystemSettingString(config.ENGINE_STUCK_WORKFLOWS_INTERVAL))
 	ticker := time.NewTicker(dur)
@@ -194,45 +243,53 @@ func startWorkflowRepairService(ctx context.Context, wm *WorkflowManager) {
 			slog.InfoContext(ctx, "Workflow repair service stopping due to context cancel")
 			return
 		case <-ticker.C:
-			// Find stuck workflows and attempt to wake them up
-			stuckWorkflows, err := wm.WorkflowRepo.FindStuckWorkflows(
-				config.GetSystemSettingString(config.ENGINE_STUCK_WORKFLOWS_REPAIR_AFTER_MINUTES), config.GetSystemSettingString(config.ENGINE_EXECUTOR_GROUP),
-				100)
-			if err != nil {
-				slog.Error("Error finding stuck workflows", "error", err)
-				continue
-			}
-			for _, wf := range *stuckWorkflows {
-				slog.Warn("Repairing stuck workflow", "workflow_id", wf.ID, "business_key", wf.BusinessKey, "Current State", wf.State, "Status", wf.Status)
-				// Mark as scheduled and add to queue
-				previousExecutorId := wf.ExecutorID
-				exclusiveLock := wm.WorkflowRepo.LockWorkflowByModified(wf.ID, wf.Modified)
-				if exclusiveLock {
-					wm.stats.Repair()
-					_, _ = wm.WorkflowActionRepo.Save(&domain.WorkflowAction{
-						WorkflowID:     wf.ID,
-						ExecutorID:     wm.executorID,
-						ExecutionCount: 1,
-						Type:           "REPAIRED",
-						Name:           "REPAIRED",
-						Text:           "Repaired and scheduled, previous executor was: " + fmt.Sprint(previousExecutorId.String),
-						DateTime:       time.Now(),
-					})
-					//set the workflow to next execute now
-					err := wm.WorkflowRepo.UpdateNextActivationSpecific(wf.ID, time.Now())
-					if err != nil {
-						slog.ErrorContext(ctx, "Failed to repair update workflow next activation", "workflow_id", wf.ID, "error", err)
-					}
-					err = wm.WorkflowRepo.ClearExecutorId(wf.ID)
-					if err != nil {
-						slog.ErrorContext(ctx, "Failed to repair clear executor id", "workflow_id", wf.ID, "error", err)
-					}
-
-				}
-			}
+			wm.repairStuckWorkflows(ctx)
 		}
 	}
 
+}
+
+// repairStuckWorkflows performs one pass over the workflows whose holders stopped
+// heart-beating. Every side effect (the REPAIRED history row, the repair counter
+// and the wakeup) happens only when the guarded reclaim actually changed a row, so
+// repairing the same workflow twice has no effect the second time.
+func (wm *WorkflowManager) repairStuckWorkflows(ctx context.Context) {
+	// Find stuck workflows and attempt to wake them up
+	stuckWorkflows, err := wm.WorkflowRepo.FindStuckWorkflows(
+		config.GetSystemSettingString(config.ENGINE_STUCK_WORKFLOWS_REPAIR_AFTER_MINUTES), config.GetSystemSettingString(config.ENGINE_EXECUTOR_GROUP),
+		100)
+	if err != nil {
+		slog.Error("Error finding stuck workflows", "error", err)
+		return
+	}
+	repaired := 0
+	for _, wf := range *stuckWorkflows {
+		slog.Warn("Repairing stuck workflow", "workflow_id", wf.ID, "business_key", wf.BusinessKey, "Current State", wf.State, "Status", wf.Status)
+		previousExecutorId := wf.ExecutorID
+		// The atomic reclaim decides who wins: a stale modified, a finished run, or a
+		// manual LOCK all make this match nothing, so the row is left exactly as it is.
+		if !wm.WorkflowRepo.RepairStuckWorkflow(wf.ID, wf.Modified) {
+			slog.DebugContext(ctx, "Workflow changed before it could be repaired, leaving it alone", "workflow_id", wf.ID)
+			continue
+		}
+		repaired++
+		wm.stats.Repair()
+		// History is written only after the row was reclaimed, so a REPAIRED action can
+		// never describe a workflow an old executor still holds.
+		_, _ = wm.WorkflowActionRepo.Save(&domain.WorkflowAction{
+			WorkflowID:     wf.ID,
+			ExecutorID:     wm.executorID,
+			ExecutionCount: 1,
+			Type:           "REPAIRED",
+			Name:           "REPAIRED",
+			Text:           "Repaired and scheduled, previous executor was: " + fmt.Sprint(previousExecutorId.String),
+			DateTime:       time.Now(),
+		})
+	}
+	if repaired > 0 {
+		// The reclaimed rows are due immediately; wake the poller instead of waiting for the tick.
+		wm.Wakeup()
+	}
 }
 
 func registerWorkflowDefinitions(ctx context.Context, wm *WorkflowManager) {

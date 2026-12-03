@@ -18,6 +18,7 @@ import (
 	"github.com/RealZimboGuy/gopherflow/internal/maintenance"
 	"github.com/RealZimboGuy/gopherflow/internal/migrations"
 	"github.com/RealZimboGuy/gopherflow/internal/repository"
+	"github.com/RealZimboGuy/gopherflow/internal/util"
 	"github.com/RealZimboGuy/gopherflow/internal/web"
 	"github.com/RealZimboGuy/gopherflow/pkg/gopherflow/core"
 	"github.com/lmittmann/tint"
@@ -236,7 +237,7 @@ func setupSqlLiteDatabase() *sql.DB {
 		panic("DATABASE_SQLLITE_FILE_NAME must be set")
 	}
 	dsn := sqliteDSN(fileName)
-	dbURL := "sqlite://" + dsn
+	dbURL := util.SqliteMigrateURL(dsn)
 	slog.Info("Using SQLite database", "file", fileName)
 	slog.Info("Running migrations")
 	if err := runMigrationsFromEmbed("sqllite3", dbURL); err != nil {
@@ -301,6 +302,14 @@ func runMigrationsFromEmbed(migrationsPath string, dbURL string) error {
 	if err != nil {
 		return err
 	}
+	// The migrate instance opens its own database connection. Without closing it
+	// the connection leaks and, on Windows, keeps an OS-level lock on the SQLite
+	// file so it can never be deleted while the process lives.
+	defer func() {
+		if sourceErr, dbErr := m.Close(); sourceErr != nil || dbErr != nil {
+			slog.Error("Failed to close migration handle", "source_error", sourceErr, "database_error", dbErr)
+		}
+	}()
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 		return err
 	}

@@ -576,8 +576,20 @@ func (c *WorkflowsController) handleUpdateWorkflowStateAndWait(w http.ResponseWr
 			http.Error(w, "failed to serialize state vars", http.StatusInternalServerError)
 			return
 		}
-		if err := c.WorkflowRepo.SaveWorkflowVariablesAndTouch(wf.ID, string(b)); err != nil {
-			slog.Error("SaveWorkflowVariablesAndTouch failed", "error", err)
+		// The row was locked above, but re-read its version and write through the same
+		// modified guard as /statevars so a concurrent claim or reclaim cannot be
+		// silently overwritten.
+		current, err := c.WorkflowRepo.FindByID(wf.ID)
+		if err != nil || current == nil {
+			http.Error(w, "workflow not found", http.StatusNotFound)
+			return
+		}
+		if err := c.WorkflowRepo.SaveWorkflowVariablesIfCurrent(wf.ID, string(b), current.Modified); err != nil {
+			if errors.Is(err, repository.ErrWorkflowChanged) {
+				http.Error(w, errWorkflowExecuting, http.StatusConflict)
+				return
+			}
+			slog.Error("SaveWorkflowVariablesIfCurrent failed", "error", err)
 			http.Error(w, "failed to update state var", http.StatusInternalServerError)
 			return
 		}
@@ -655,6 +667,16 @@ func (c *WorkflowsController) handleUpdateStateVar(w http.ResponseWriter, r *htt
 		http.Error(w, "key is required", http.StatusBadRequest)
 		return
 	}
+	// Re-read under the same rule as the state endpoint: a workflow a worker holds
+	// would overwrite this variable when it next saves its state.
+	if wf, err = c.WorkflowRepo.FindByID(wf.ID); err != nil || wf == nil {
+		http.Error(w, "workflow not found", http.StatusNotFound)
+		return
+	}
+	if workflowIsRunning(wf) {
+		http.Error(w, errWorkflowExecuting, http.StatusConflict)
+		return
+	}
 	// Parse current state vars JSON to map
 	vars := map[string]string{}
 	if wf.StateVars.Valid && wf.StateVars.String != "" {
@@ -666,8 +688,14 @@ func (c *WorkflowsController) handleUpdateStateVar(w http.ResponseWriter, r *htt
 		http.Error(w, "failed to serialize state vars", http.StatusInternalServerError)
 		return
 	}
-	if err := c.WorkflowRepo.SaveWorkflowVariablesAndTouch(wf.ID, string(b)); err != nil {
-		slog.Error("SaveWorkflowVariablesAndTouch failed", "error", err)
+	// Touch guarded by the modified value read above: a claim or repair that wins the
+	// row in the meantime changes modified, and this then fails instead of overwriting it.
+	if err := c.WorkflowRepo.SaveWorkflowVariablesIfCurrent(wf.ID, string(b), wf.Modified); err != nil {
+		if errors.Is(err, repository.ErrWorkflowChanged) {
+			http.Error(w, errWorkflowExecuting, http.StatusConflict)
+			return
+		}
+		slog.Error("SaveWorkflowVariablesIfCurrent failed", "error", err)
 		http.Error(w, "failed to update state var", http.StatusInternalServerError)
 		return
 	}
@@ -732,8 +760,7 @@ func contains(arr []string, val string) bool {
 
 // requestUsername is the authenticated user of r, as set by the auth middleware for both console sessions and
 // API keys, or "unknown" when the request carries none. It names who did something in a workflow's action log.
-// errWorkflowExecuting is returned for a manual change to a workflow a worker holds.
-const errWorkflowExecuting = "workflow is executing, try again"
+const errWorkflowExecuting = "workflow is SCHEDULED or EXECUTING and held by an executor; wait for it to finish or let the repair service reclaim it before changing it"
 
 // workflowIsRunning reports whether a worker has claimed the workflow and not yet let go of it.
 // A manual change made then would be overwritten when the worker finishes. Claiming and starting

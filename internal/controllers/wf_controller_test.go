@@ -83,6 +83,7 @@ func (m *MockWorkflowRepo) FindStuckWorkflows(minutesRepair string, executorGrou
 	return nil, nil
 }
 func (m *MockWorkflowRepo) LockWorkflowByModified(id int64, modified time.Time) bool { return true }
+func (m *MockWorkflowRepo) RepairStuckWorkflow(id int64, modified time.Time) bool    { return false }
 func (m *MockWorkflowRepo) FindHeldByExecutor(_ int64, _ time.Time, _ int) (*[]domain.Workflow, error) {
 	return nil, nil
 }
@@ -92,6 +93,9 @@ func (m *MockWorkflowRepo) SearchWorkflows(req models.SearchWorkflowRequest) (*[
 }
 func (m *MockWorkflowRepo) FindByExternalId(id string) (*domain.Workflow, error)      { return nil, nil }
 func (m *MockWorkflowRepo) SaveWorkflowVariablesAndTouch(id int64, vars string) error { return nil }
+func (m *MockWorkflowRepo) SaveWorkflowVariablesIfCurrent(id int64, vars string, expectedModified time.Time) error {
+	return nil
+}
 
 type MockWorkflowActionRepo struct {
 	FindAllByWorkflowIDFunc func(workflowID int64) (*[]domain.WorkflowAction, error)
