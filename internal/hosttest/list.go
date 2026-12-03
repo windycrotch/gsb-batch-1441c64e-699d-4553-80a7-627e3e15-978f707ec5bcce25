@@ -148,5 +148,13 @@ var tests = []struct {
 	{"ResumeListsARunningStep", testResumeListsARunningStep},
 	{"ResumeListsARetryAtItsJobsTime", testResumeListsARetryAtItsJobsTime},
 	{"CancelAPausedRun", testCancelAPausedRun},
+	{"PausedRunSurvivesReopen", testPausedRunSurvivesReopen},
+	{"ResumeMakesOverdueJobsClaimableAtOnce", testResumeMakesOverdueJobsClaimableAtOnce},
+	{"ResumeKeepsAFutureJobsDeadline", testResumeKeepsAFutureJobsDeadline},
+	{"PauseAfterAClaimKeepsTheClaimRefundable", testPauseAfterAClaimKeepsTheClaimRefundable},
+	{"StaleWriteAfterResumeCannotOverwriteTheNewState", testStaleWriteAfterResumeCannotOverwriteTheNewState},
+	{"PauseLetsARunningStepFinishAndSettle", testPauseLetsARunningStepFinishAndSettle},
+	{"ShutdownOfAPausedRunGivesBackAnUnsettledJob", testShutdownOfAPausedRunGivesBackAnUnsettledJob},
+	{"ConcurrentPauseAndResumeHammer", testConcurrentPauseAndResumeHammer},
 	{"WaitStepThroughDeliverByName", testWaitStepThroughDeliverByName},
 }
