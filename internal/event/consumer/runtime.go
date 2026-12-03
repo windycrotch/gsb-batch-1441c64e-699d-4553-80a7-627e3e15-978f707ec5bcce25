@@ -153,96 +153,7 @@ func (r *Runtime) Start(ctx context.Context) {
 		delete(r.prepared, registration.Topic)
 		go func(reg Registration, initial Reader) {
 			defer r.workers.Done()
-			reader := initial
-			defer func() {
-				if reader != nil {
-					_ = r.closeReader(reader)
-				}
-			}()
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			retryPolicy := r.retryPolicy()
-			if reader == nil {
-				var ok bool
-				reader, ok = r.acquireReader(ctx, reg, retryPolicy, nil, true, "initialization")
-				if !ok {
-					return
-				}
-			}
-			var ok bool
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-					msg, err := reader.Read(ctx)
-					if err != nil {
-						if ctx.Err() != nil {
-							return
-						}
-						log.Printf("[Event Consumer] Transport read failed (topic=%s): %v", reg.Topic, err)
-						_ = r.closeReader(reader)
-						reader = nil
-						reader, ok = r.acquireReader(ctx, reg, retryPolicy, err, false, "reconnect")
-						if !ok {
-							return
-						}
-						continue
-					}
-
-					executionErr := r.executeMessage(ctx, reg, msg)
-					if err := executionErr; err != nil {
-						log.Printf(
-							"[Event Consumer] Handler execution failed (%s): %v",
-							reg.Topic,
-							err,
-						)
-						// 핸들러 실패 시 NACK
-						if nackErr := msg.Nack(); nackErr != nil {
-							if !errors.Is(nackErr, ErrReaderInvalidated) {
-								log.Printf(
-									"[Event Consumer] NACK failed (%s): %v",
-									reg.Topic,
-									nackErr,
-								)
-							}
-							_ = r.closeReader(reader)
-							reader = nil
-							// 실패한 전달을 다시 읽기 위해 reader를 폐기한 경우에도 즉시
-							// 재생성하지 않습니다. 영구적으로 실패하는 메시지가 consumer group
-							// 재가입과 같은 offset 재처리를 무제한으로 빠르게 반복하지 않도록
-							// 전송 재시도 정책의 backoff를 먼저 적용합니다.
-							reader, ok = r.acquireReader(ctx, reg, retryPolicy, nackErr, false, "reconnect")
-							if !ok {
-								return
-							}
-						}
-						continue
-					}
-
-					// 핸들러 성공 시 ACK
-					if ackErr := msg.Ack(); ackErr != nil {
-						log.Printf(
-							"[Event Consumer] ACK failed (%s): %v",
-							reg.Topic,
-							ackErr,
-						)
-						_ = r.closeReader(reader)
-						reader = nil
-						// ACK 실패도 같은 offset을 다시 읽게 되므로 즉시 재가입하지 않고
-						// 동일한 backoff 경계를 적용합니다.
-						reader, ok = r.acquireReader(ctx, reg, retryPolicy, ackErr, false, "reconnect")
-						if !ok {
-							return
-						}
-					}
-				}
-			}
+			r.runConsumer(ctx, reg, initial)
 		}(registration, initial)
 	}
 	r.lifecycleMu.Unlock()
@@ -250,6 +161,177 @@ func (r *Runtime) Start(ctx context.Context) {
 		r.workers.Wait()
 		r.finish()
 	}()
+}
+
+// reconnectBackoff는 한 소비 워커가 연속으로 겪는 세션 실패(읽기 오류,
+// ACK/NACK 실패 또는 리더 무효화) 사이의 재연결 지연을 누적합니다.
+// 정상적인 전달 한 건이 확인까지 끝나면 초기 지연으로 되돌립니다.
+// 이 상태는 워커 고루틴 하나에서만 접근하므로 별도 동기화가 필요 없습니다.
+type reconnectBackoff struct {
+	delay time.Duration
+}
+
+func newReconnectBackoff(policy TransportRetryPolicy) *reconnectBackoff {
+	return &reconnectBackoff{delay: policy.InitialDelay}
+}
+
+func (b *reconnectBackoff) reset(policy TransportRetryPolicy) {
+	b.delay = policy.InitialDelay
+}
+
+func (b *reconnectBackoff) advance(policy TransportRetryPolicy) {
+	b.delay = nextRetryDelay(b.delay, policy)
+}
+
+// runConsumer는 구독 하나의 읽기 -> 핸들러 -> Ack/Nack 직렬 파이프라인을 실행합니다.
+// 컨텍스트가 취소되면 새 메시지를 읽지 않고, 이미 읽은 전달은 핸들러와 확인이
+// 끝날 때까지 기다린 뒤 종료합니다. 재연결 대기 중 취소되면 새 Reader를 만들지 않습니다.
+func (r *Runtime) runConsumer(ctx context.Context, reg Registration, initial Reader) {
+	reader := initial
+	defer func() {
+		if reader != nil {
+			_ = r.closeReader(reader)
+		}
+	}()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	retryPolicy := r.retryPolicy()
+	backoff := newReconnectBackoff(retryPolicy)
+
+	if reader == nil {
+		var ok bool
+		reader, ok = r.acquireReader(ctx, reg, retryPolicy, nil, true, "initialization")
+		if !ok {
+			return
+		}
+	}
+
+	for {
+		// 취소가 확정된 뒤에는 select default의 임의 선택 없이 즉시 종료하여,
+		// 취소 이후 새 Pull(Read)이 플랫폼으로 나가지 않게 합니다.
+		if err := ctx.Err(); err != nil {
+			return
+		}
+
+		msg, err := reader.Read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[Event Consumer] Transport read failed (topic=%s): %v", reg.Topic, err)
+			r.discardReader(reader)
+			reader = nil
+			next, ok := r.reconnectReader(ctx, reg, retryPolicy, backoff, err, "reconnect")
+			if !ok {
+				return
+			}
+			reader = next
+			continue
+		}
+
+		// 이 시점의 msg는 이미 플랫폼에서 전달된 in-flight 메시지입니다.
+		// 핸들러가 끝날 때까지 기다린 뒤 결과에 따라 정확히 한 번만 확인합니다.
+		executionErr := r.executeMessage(ctx, reg, msg)
+		if executionErr != nil {
+			log.Printf(
+				"[Event Consumer] Handler execution failed (%s): %v",
+				reg.Topic,
+				executionErr,
+			)
+			// 핸들러 실패 시 NACK. Message의 settleOnce가 Ack와의 교차 호출도 막습니다.
+			if nackErr := msg.Nack(); nackErr != nil {
+				r.logSettlementFailure("NACK", reg.Topic, nackErr)
+				// 실패한 전달을 다시 읽기 위해 reader 세션을 폐기하고 백오프 후 재생성합니다.
+				r.discardReader(reader)
+				reader = nil
+				next, ok := r.reconnectReader(ctx, reg, retryPolicy, backoff, nackErr, "reconnect")
+				if !ok {
+					return
+				}
+				reader = next
+				continue
+			}
+			// NACK이 플랫폼에 수락된 경우 현재 세션은 건강합니다.
+			backoff.reset(retryPolicy)
+			continue
+		}
+
+		// 핸들러 성공 시 ACK
+		if ackErr := msg.Ack(); ackErr != nil {
+			r.logSettlementFailure("ACK", reg.Topic, ackErr)
+			// ACK 실패도 같은 offset을 다시 읽게 되므로 세션을 폐기하고
+			// 누적 백오프 경계를 적용해 재연결합니다.
+			r.discardReader(reader)
+			reader = nil
+			next, ok := r.reconnectReader(ctx, reg, retryPolicy, backoff, ackErr, "reconnect")
+			if !ok {
+				return
+			}
+			reader = next
+			continue
+		}
+
+		// 확인까지 성공한 정상 주기입니다. 재연결 백오프를 초기화합니다.
+		backoff.reset(retryPolicy)
+	}
+}
+
+// discardReader는 현재 Reader 세션을 닫고 정리 오류를 히스토리에 기록합니다.
+// closeReader는 panic 복구와 오류 기록을 모두 처리합니다.
+func (r *Runtime) discardReader(reader Reader) {
+	_ = r.closeReader(reader)
+}
+
+func (r *Runtime) logSettlementFailure(kind, topic string, err error) {
+	// ErrReaderInvalidated는 다음 offset을 읽기 전 세션을 재생성하라는 정상 신호입니다.
+	if errors.Is(err, ErrReaderInvalidated) {
+		return
+	}
+	log.Printf("[Event Consumer] %s failed (%s): %v", kind, topic, err)
+}
+
+// reconnectReader는 세션 실패 뒤 설정된 정책에 따라 백오프를 기다리고 Reader를
+// 다시 생성합니다. backoff는 호출 간 지연을 누적해 연속 실패 시 재연결 간격이
+// 증가하도록 합니다. ctx가 취소되면 대기/생성 중단 후 false를 반환하며
+// 취소 뒤 새 Reader를 시작하지 않습니다.
+func (r *Runtime) reconnectReader(
+	ctx context.Context,
+	reg Registration,
+	policy TransportRetryPolicy,
+	backoff *reconnectBackoff,
+	lastErr error,
+	stage string,
+) (Reader, bool) {
+	if err := ctx.Err(); err != nil {
+		return nil, false
+	}
+	for attempts := 1; ; attempts++ {
+		if policy.MaxAttempts > 0 && attempts > policy.MaxAttempts {
+			runtimeErr := fmt.Errorf("[Event Consumer] Transport %s attempts exhausted (topic=%s attempts=%d): %w", stage, reg.Topic, policy.MaxAttempts, lastErr)
+			r.forwardError(runtimeErr)
+			r.initiateStop()
+			return nil, false
+		}
+		delay := r.jitterDelay(backoff.delay, policy.Jitter)
+		if !r.waitRetry(ctx, delay) {
+			return nil, false
+		}
+		reader, err := r.buildReader(ctx, reg)
+		backoff.advance(policy)
+		if err == nil {
+			return reader, true
+		}
+		if permanentFactoryError(err) {
+			r.forwardError(err)
+			r.initiateStop()
+			return nil, false
+		}
+		lastErr = err
+		log.Printf("[Event Consumer] Transport %s failed (topic=%s attempt=%d): %v", stage, reg.Topic, attempts, err)
+	}
 }
 
 func (r *Runtime) acquireReader(
