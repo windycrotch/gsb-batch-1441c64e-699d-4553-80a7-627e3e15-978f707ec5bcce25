@@ -52,14 +52,20 @@ func (s *store) ReadSeedCompleted(uuid []byte, seed string) (bool, error) {
 	return count > 0, nil
 }
 
-func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
+func readSystemSaveData(ex rowExecutor, uuid []byte) (defs.SystemSaveData, error) {
 	var system defs.SystemSaveData
 
 	var data []byte
-	err := handle.QueryRow("SELECT data FROM systemSaveData WHERE uuid = ?", uuid).Scan(&data)
+	err := ex.QueryRow("SELECT data FROM systemSaveData WHERE uuid = ?", uuid).Scan(&data)
 	if err != nil {
 		return system, err
 	}
+
+	return decodeSystemSaveData(data)
+}
+
+func decodeSystemSaveData(data []byte) (defs.SystemSaveData, error) {
+	var system defs.SystemSaveData
 
 	zr, err := zstd.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -76,30 +82,47 @@ func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
 	return system, nil
 }
 
-func (s *store) StoreSystemSaveData(uuid []byte, data defs.SystemSaveData) error {
+func encodeSystemSaveData(data defs.SystemSaveData) ([]byte, error) {
 	buf := new(bytes.Buffer)
 
 	zw, err := zstd.NewWriter(buf)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = gob.NewEncoder(zw).Encode(data)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = zw.Close()
 	if err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
+}
+
+func storeSystemSaveData(ex rowExecutor, uuid []byte, data defs.SystemSaveData) error {
+	buf, err := encodeSystemSaveData(data)
+	if err != nil {
 		return err
 	}
 
-	_, err = handle.Exec("REPLACE INTO systemSaveData (uuid, data, timestamp) VALUES (?, ?, UTC_TIMESTAMP())", uuid, buf.Bytes())
+	_, err = ex.Exec("REPLACE INTO systemSaveData (uuid, data, timestamp) VALUES (?, ?, UTC_TIMESTAMP())", uuid, buf)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
+	return readSystemSaveData(handle, uuid)
+}
+
+func (s *store) StoreSystemSaveData(uuid []byte, data defs.SystemSaveData) error {
+	return storeSystemSaveData(handle, uuid, data)
 }
 
 func (s *store) DeleteSystemSaveData(uuid []byte) error {
@@ -111,11 +134,11 @@ func (s *store) DeleteSystemSaveData(uuid []byte) error {
 	return nil
 }
 
-func (s *store) ReadSessionSaveData(uuid []byte, slot int) (defs.SessionSaveData, error) {
+func readSessionSaveData(ex rowExecutor, uuid []byte, slot int) (defs.SessionSaveData, error) {
 	var session defs.SessionSaveData
 
 	var data []byte
-	err := handle.QueryRow("SELECT data FROM sessionSaveData WHERE uuid = ? AND slot = ?", uuid, slot).Scan(&data)
+	err := ex.QueryRow("SELECT data FROM sessionSaveData WHERE uuid = ? AND slot = ?", uuid, slot).Scan(&data)
 	if err != nil {
 		return session, err
 	}
@@ -135,6 +158,10 @@ func (s *store) ReadSessionSaveData(uuid []byte, slot int) (defs.SessionSaveData
 	return session, nil
 }
 
+func (s *store) ReadSessionSaveData(uuid []byte, slot int) (defs.SessionSaveData, error) {
+	return readSessionSaveData(handle, uuid, slot)
+}
+
 func (s *store) GetLatestSessionSaveDataSlot(uuid []byte) (int, error) {
 	var slot int
 	err := handle.QueryRow("SELECT slot FROM sessionSaveData WHERE uuid = ? ORDER BY timestamp DESC, slot ASC LIMIT 1", uuid).Scan(&slot)
@@ -145,7 +172,7 @@ func (s *store) GetLatestSessionSaveDataSlot(uuid []byte) (int, error) {
 	return slot, nil
 }
 
-func (s *store) StoreSessionSaveData(uuid []byte, data defs.SessionSaveData, slot int) error {
+func storeSessionSaveData(ex rowExecutor, uuid []byte, data defs.SessionSaveData, slot int) error {
 	buf := new(bytes.Buffer)
 
 	zw, err := zstd.NewWriter(buf)
@@ -163,12 +190,16 @@ func (s *store) StoreSessionSaveData(uuid []byte, data defs.SessionSaveData, slo
 		return err
 	}
 
-	_, err = handle.Exec("REPLACE INTO sessionSaveData (uuid, slot, data, timestamp) VALUES (?, ?, ?, UTC_TIMESTAMP())", uuid, slot, buf.Bytes())
+	_, err = ex.Exec("REPLACE INTO sessionSaveData (uuid, slot, data, timestamp) VALUES (?, ?, ?, UTC_TIMESTAMP())", uuid, slot, buf.Bytes())
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (s *store) StoreSessionSaveData(uuid []byte, data defs.SessionSaveData, slot int) error {
+	return storeSessionSaveData(handle, uuid, data, slot)
 }
 
 func (s *store) DeleteSessionSaveData(uuid []byte, slot int) error {

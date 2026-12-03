@@ -59,3 +59,20 @@ func (s *store) StoreSystemSaveDataS3(uuid []byte, data defs.SystemSaveData) err
 
 	return nil
 }
+
+func (s *store) DeleteSystemSaveFromS3(uuid []byte) error {
+	username, err := s.FetchUsernameFromUUID(uuid)
+	if err != nil {
+		return err
+	}
+
+	_, err = s3client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: aws.String(os.Getenv("S3_SYSTEM_BUCKET_NAME")),
+		Key:    aws.String(username),
+	})
+	if err != nil {
+		return err
+	}
+
+	return nil
+}

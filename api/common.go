@@ -26,7 +26,39 @@ import (
 
 	"github.com/pagefaultgames/rogueserver/api/account"
 	"github.com/pagefaultgames/rogueserver/api/daily"
+	"github.com/pagefaultgames/rogueserver/api/savedata"
 	"github.com/pagefaultgames/rogueserver/db"
+	"github.com/pagefaultgames/rogueserver/defs"
+)
+
+// SavedataStoreInterface is the storage surface used by the savedata HTTP
+// handlers. It exists so the handlers can be exercised against an in-memory
+// implementation in tests while production keeps using db.Store.
+type SavedataStoreInterface interface {
+	savedata.UpdateAllStore
+	savedata.ActiveSessionStore
+
+	// Session slot access.
+	ReadSessionSaveData(uuid []byte, slot int) (defs.SessionSaveData, error)
+	StoreSessionSaveData(uuid []byte, data defs.SessionSaveData, slot int) error
+	DeleteSessionSaveData(uuid []byte, slot int) error
+
+	// Session clear bookkeeping.
+	UpdateAccountLastActivity(uuid []byte) error
+	TryAddSeedCompletion(uuid []byte, seed string, mode int) (bool, error)
+	AddOrUpdateAccountDailyRun(uuid []byte, score int, waveCompleted int) error
+	SetAccountBanned(uuid []byte, banned bool) error
+	ReadSeedCompleted(uuid []byte, seed string) (bool, error)
+	GetDailyRunSeed() (string, error)
+}
+
+var (
+	// SavedataStore backs the savedata HTTP endpoints. Overridden in tests.
+	SavedataStore SavedataStoreInterface = db.Store
+
+	// UUIDFromRequest authenticates a request and returns the account UUID.
+	// Overridden in tests that do not set up the accounts table.
+	UUIDFromRequest = uuidFromRequest
 )
 
 func Init(mux *http.ServeMux) error {

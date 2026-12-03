@@ -246,6 +246,10 @@ func (s *store) UpdateAccountLastActivity(uuid []byte) error {
 }
 
 func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error {
+	return updateAccountStats(handle, uuid, stats, voucherCounts)
+}
+
+func updateAccountStats(ex rowExecutor, uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error {
 	var columns = []string{"playTime", "battles", "classicSessionsPlayed", "sessionsWon", "highestEndlessWave", "highestLevel", "pokemonSeen", "pokemonDefeated", "pokemonCaught", "pokemonHatched", "eggsPulled", "regularVouchers", "plusVouchers", "premiumVouchers", "goldenVouchers"}
 
 	var statCols []string
@@ -314,7 +318,7 @@ func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCou
 		query += col + " = ?"
 	}
 
-	_, err := handle.Exec(query, statArgs...)
+	_, err := ex.Exec(query, statArgs...)
 	if err != nil {
 		return err
 	}
@@ -358,16 +362,14 @@ func (s *store) UpdateTrainerIds(trainerId, secretId int, uuid []byte) error {
 	return nil
 }
 
+// IsActiveSession reports whether the client owns the account. It must not
+// change ownership: callers that want to claim the account use
+// AcquireActiveSession, which is serialized with save transactions.
 func (s *store) IsActiveSession(uuid []byte, sessionId string) (bool, error) {
 	var id string
 	err := handle.QueryRow("SELECT clientSessionId FROM activeClientSessions WHERE uuid = ?", uuid).Scan(&id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			err = s.UpdateActiveSession(uuid, sessionId)
-			if err != nil {
-				return false, err
-			}
-
 			return true, nil
 		}
 
