@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"path/filepath"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -282,7 +282,10 @@ func ApplyMigrations(ctx context.Context, db *sql.DB, dbType string, migrationsF
 		slog.Info("applying migration", "filename", filename)
 
 		// Read and parse migration file
-		filePath := filepath.Join(migrationsDir, filename)
+		// path.Join, not filepath.Join: even an embed.FS (and the os.DirFS
+		// built from such a path) wants slash-separated names, and a
+		// backslash-separated name fails to open on Windows.
+		filePath := path.Join(migrationsDir, filename)
 		content, err := fs.ReadFile(migrationsFS, filePath)
 		if err != nil {
 			return appliedVersions, fmt.Errorf("failed to read migration file %s: %w", filename, err)

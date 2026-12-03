@@ -224,9 +224,26 @@ type ListInstancesOptions struct {
 }
 
 // LockManager handles distributed locking operations.
+//
+// A holder writes its lease (lock_expires_at) with every acquisition, and a
+// running execution refreshes it, so a row's lock is "stale" — takeable
+// over by another worker — when one of these holds:
+//
+//   - its lease expired (the holder stopped refreshing it: a crash, a hang, a
+//     worker that went away), or
+//   - the row names a holder but has no lease at all (a writer that stopped
+//     between writing locked_by and writing lock_expires_at), and the row has
+//     gone untouched for a lease's worth of time.
+//
+// A live holder's fresh lease matches neither and is never stolen. The
+// identity a caller passes as workerID is a per-claim epoch (NewLockIdentity),
+// so a write from a stale round — even of the same worker process — is fenced
+// out by the ...IfLocked operations' `locked_by = holder` check.
 type LockManager interface {
-	// TryAcquireLock attempts to acquire a lock on a workflow instance.
-	// Returns true if the lock was acquired, false if already locked.
+	// TryAcquireLock attempts to acquire a lock on a workflow instance. It
+	// succeeds when the instance is unlocked, its lock is stale (see
+	// LockManager), or this holder already holds it (re-entrant), and answers
+	// false otherwise. Returns true if the lock was acquired.
 	TryAcquireLock(ctx context.Context, instanceID, workerID string, timeoutSec int) (bool, error)
 
 	// ReleaseLock releases the lock on a workflow instance.
@@ -236,18 +253,22 @@ type LockManager interface {
 	// worker no longer holds the lock.
 	RefreshLock(ctx context.Context, instanceID, workerID string, timeoutSec int) error
 
-	// CleanupStaleLocks releases locks that have expired and returns
-	// information about running workflows that need to be resumed.
+	// CleanupStaleLocks releases locks whose holder is gone and returns
+	// information about running workflows that need to be resumed. It is the
+	// sweep half of crash recovery: it clears an expired lease, or a
+	// lease-less holder residue that has sat untouched for a lease, and
+	// leaves a live holder's fresh lease alone. It clears only the rows it
+	// released, so a lease another process installed meanwhile survives.
 	CleanupStaleLocks(ctx context.Context, timeoutSec int) ([]StaleWorkflowInfo, error)
 
 	// ClaimResumableWorkflows atomically claims up to limit resumable
 	// instances for workerID: one statement both selects claimable rows
 	// (running, of a workflow version this worker runs, unlocked or
-	// lease-expired) and installs the lease, so concurrent workers take
-	// disjoint sets instead of all racing to claim the same head rows that
-	// FindResumableWorkflows returns. Instances of another source hash are
-	// left for the workers that run that code. An empty versions claims
-	// nothing.
+	// stale-locked as CleanupStaleLocks defines it) and installs the lease,
+	// so concurrent workers take disjoint sets instead of all racing to
+	// claim the same head rows that FindResumableWorkflows returns.
+	// Instances of another source hash are left for the workers that run that
+	// code. An empty versions claims nothing.
 	ClaimResumableWorkflows(ctx context.Context, workerID string, versions []WorkflowVersion, leaseSec, limit int) ([]*ResumableWorkflow, error)
 }
 

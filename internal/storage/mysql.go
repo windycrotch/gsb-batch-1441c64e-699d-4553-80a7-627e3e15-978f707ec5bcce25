@@ -709,6 +709,11 @@ func (s *MySQLStorage) FindResumableWorkflows(ctx context.Context, workflowNames
 // and the update run inside one transaction: the SELECT FOR UPDATE
 // SKIP LOCKED holds the rows until commit and concurrent workers take
 // disjoint sets.
+//
+// A row is claimable when it is unlocked or its lock is stale (staleLockCond):
+// an expired lease is a holder that stopped refreshing, and a holder row with
+// no lease at all is a residue reclaimed after one lease of inactivity. A live
+// holder's fresh lease matches neither and is left alone.
 func (s *MySQLStorage) ClaimResumableWorkflows(ctx context.Context, workerID string, versions []WorkflowVersion, leaseSec, limit int) ([]*ResumableWorkflow, error) {
 	if limit <= 0 {
 		limit = 100
@@ -725,10 +730,12 @@ func (s *MySQLStorage) ClaimResumableWorkflows(ctx context.Context, workerID str
 
 	filter, filterArgs := versionFilter(versions, questionMarks)
 	now := time.Now().UTC()
-	args := make([]any, 0, len(filterArgs)+3)
+	staleCond, staleArgs := mysqlLockTime.staleLockCond(now, leaseCutoff(now, leaseSec), questionMarks)
+	args := make([]any, 0, len(filterArgs)+len(staleArgs)+3)
 	args = append(args, StatusRunning)
 	args = append(args, filterArgs...)
-	args = append(args, now, limit)
+	args = append(args, staleArgs...)
+	args = append(args, limit)
 
 	// A locking read locks every row it reads. The hint makes the claim read
 	// the candidates in claim order from idx_instances_claim (status,
@@ -742,11 +749,11 @@ func (s *MySQLStorage) ClaimResumableWorkflows(ctx context.Context, workerID str
 		WHERE status = ?
 		AND framework = 'go'
 		AND %s
-		AND (locked_by IS NULL OR locked_by = '' OR lock_expires_at < ?)
+		AND (locked_by IS NULL OR locked_by = '' OR %s)
 		ORDER BY updated_at ASC
 		LIMIT ?
 		FOR UPDATE SKIP LOCKED
-	`, filter), args...)
+	`, filter, staleCond), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -799,12 +806,16 @@ func (s *MySQLStorage) TryAcquireLock(ctx context.Context, instanceID, workerID 
 	now := time.Now().UTC()
 	expiresAt := now.Add(time.Duration(timeoutSec) * time.Second)
 
+	staleCond, staleArgs := mysqlLockTime.staleLockCond(now, leaseCutoff(now, timeoutSec), questionMarks)
+	args := []any{workerID, now, expiresAt, now, instanceID, workerID}
+	args = append(args, staleArgs...)
+
 	result, err := conn.ExecContext(ctx, `
 		UPDATE workflow_instances
 		SET locked_by = ?, locked_at = ?, lock_expires_at = ?, updated_at = ?
 		WHERE instance_id = ?
-		AND (locked_by IS NULL OR locked_by = '' OR locked_by = ? OR lock_expires_at < ?)
-	`, workerID, now, expiresAt, now, instanceID, workerID, now)
+		AND (locked_by IS NULL OR locked_by = '' OR locked_by = ? OR `+staleCond+`)
+	`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -850,45 +861,84 @@ func (s *MySQLStorage) RefreshLock(ctx context.Context, instanceID, workerID str
 	return nil
 }
 
-// CleanupStaleLocks cleans up expired locks and returns workflows to resume.
+// CleanupStaleLocks releases locks whose holder is gone and returns the
+// running workflows a worker should resume. A lock is stale when its lease
+// expired, or when the row carries no lease at all and has gone untouched for
+// a lease's worth of time (staleLockCond); a live holder's fresh lease is left
+// alone, so an instance still executing is never stolen.
+//
+// It clears only the rows it actually released, with the same staleness
+// condition in the UPDATE, so a lease another process installed between the
+// scan and the release is not cleared underneath it.
 func (s *MySQLStorage) CleanupStaleLocks(ctx context.Context, timeoutSec int) ([]StaleWorkflowInfo, error) {
 	conn := s.getConn(ctx)
+
+	now := time.Now().UTC()
+	staleCond, staleArgs := mysqlLockTime.staleLockCond(now, leaseCutoff(now, timeoutSec), questionMarks)
 
 	// Find stale locks (limit to 100 to prevent memory spikes)
 	rows, err := conn.QueryContext(ctx, `
 		SELECT instance_id, workflow_name
 		FROM workflow_instances
-		WHERE locked_by IS NOT NULL
-		AND lock_expires_at < NOW()
+		WHERE locked_by IS NOT NULL AND locked_by <> ''
+		AND `+staleCond+`
 		AND status IN ('running', 'waiting_for_event', 'waiting_for_timer')
 		AND framework = 'go'
 		LIMIT 100
-	`)
+	`, staleArgs...)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 
 	var stale []StaleWorkflowInfo
 	for rows.Next() {
 		var info StaleWorkflowInfo
 		if err := rows.Scan(&info.InstanceID, &info.WorkflowName); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		stale = append(stale, info)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(stale) == 0 {
+		return nil, nil
+	}
+	runSweepSeam(ctx)
 
-	// Clear stale locks (only for 'go' framework)
+	ids := make([]string, len(stale))
+	for i, info := range stale {
+		ids[i] = info.InstanceID
+	}
+	placeholders := make([]string, len(ids))
+	clearArgs := make([]any, 0, len(ids)+len(staleArgs))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		clearArgs = append(clearArgs, id)
+	}
+	clearArgs = append(clearArgs, staleArgs...)
+
+	// Clear the stale locks, re-applying the staleness condition so a lease
+	// installed after the scan survives.
 	_, err = conn.ExecContext(ctx, `
 		UPDATE workflow_instances
 		SET locked_by = NULL, locked_at = NULL, lock_expires_at = NULL, updated_at = NOW()
-		WHERE locked_by IS NOT NULL AND lock_expires_at < NOW() AND framework = 'go'
-	`)
+		WHERE instance_id IN (`+strings.Join(placeholders, ",")+`)
+		AND locked_by IS NOT NULL AND locked_by <> ''
+		AND `+staleCond+`
+		AND framework = 'go'
+	`, clearArgs...)
 	if err != nil {
 		return nil, err
 	}
 
-	return stale, nil
+	// A row another process re-leased between the scan and the clear is not
+	// one this sweep released: report only the rows it actually cleared, so
+	// the caller resumes what it freed and leaves a live lease alone.
+	return onlyUnlocked(ctx, conn, stale, questionMarks)
 }
 
 // --- History Manager ---

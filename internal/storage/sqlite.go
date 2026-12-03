@@ -719,6 +719,11 @@ func (s *SQLiteStorage) FindResumableWorkflows(ctx context.Context, workflowName
 // write lock, so no FOR UPDATE is needed; the IN-subquery's row set is
 // evaluated as of the statement, and two concurrent claimants take disjoint
 // sets because a row claimed by the first no longer matches.
+//
+// A row is claimable when it is unlocked or its lock is stale (staleLockCond):
+// an expired lease is a holder that stopped refreshing, and a holder row with
+// no lease at all is a residue reclaimed after one lease of inactivity. A live
+// holder's fresh lease matches neither and is left alone.
 func (s *SQLiteStorage) ClaimResumableWorkflows(ctx context.Context, workerID string, versions []WorkflowVersion, leaseSec, limit int) ([]*ResumableWorkflow, error) {
 	if limit <= 0 {
 		limit = 100
@@ -732,9 +737,11 @@ func (s *SQLiteStorage) ClaimResumableWorkflows(ctx context.Context, workerID st
 	expiresStr := now.Add(time.Duration(leaseSec) * time.Second).Format("2006-01-02 15:04:05")
 
 	filter, filterArgs := versionFilter(versions, questionMarks)
-	args := make([]any, 0, 4+len(filterArgs)+1)
+	staleCond, staleArgs := sqliteLockTime.staleLockCond(now, leaseCutoff(now, leaseSec), questionMarks)
+	args := make([]any, 0, 4+len(filterArgs)+len(staleArgs)+1)
 	args = append(args, workerID, nowStr, expiresStr, nowStr)
 	args = append(args, filterArgs...)
+	args = append(args, staleArgs...)
 	args = append(args, limit)
 
 	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`
@@ -745,12 +752,12 @@ func (s *SQLiteStorage) ClaimResumableWorkflows(ctx context.Context, workerID st
 			WHERE status = '%s'
 			AND framework = 'go'
 			AND %s
-			AND (locked_by IS NULL OR locked_by = '' OR datetime(lock_expires_at) < datetime('now'))
+			AND (locked_by IS NULL OR locked_by = '' OR %s)
 			ORDER BY updated_at ASC
 			LIMIT ?
 		)
 		RETURNING instance_id, workflow_name
-	`, StatusRunning, filter), args...)
+	`, StatusRunning, filter, staleCond), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -779,16 +786,21 @@ func (s *SQLiteStorage) TryAcquireLock(ctx context.Context, instanceID, workerID
 	expiresAt := now.Add(time.Duration(timeoutSec) * time.Second)
 	expiresStr := expiresAt.Format("2006-01-02 15:04:05")
 
+	staleCond, staleArgs := sqliteLockTime.staleLockCond(now, leaseCutoff(now, timeoutSec), questionMarks)
+	args := []any{workerID, nowStr, expiresStr, nowStr, instanceID, workerID}
+	args = append(args, staleArgs...)
+
 	// Allow acquiring if:
-	// 1. No lock exists (locked_by IS NULL)
-	// 2. Lock is expired (lock_expires_at < now)
+	// 1. No lock exists (locked_by IS NULL or '')
+	// 2. The lock is stale (staleLockCond: expired lease, or a lease-less
+	//    residue after one lease of inactivity)
 	// 3. Same worker already holds the lock (re-entrant)
 	result, err := conn.ExecContext(ctx, `
 		UPDATE workflow_instances
 		SET locked_by = ?, locked_at = ?, lock_expires_at = ?, updated_at = ?
 		WHERE instance_id = ?
-		AND (locked_by IS NULL OR datetime(lock_expires_at) < datetime('now') OR locked_by = ?)
-	`, workerID, nowStr, expiresStr, nowStr, instanceID, workerID)
+		AND (locked_by IS NULL OR locked_by = '' OR locked_by = ? OR `+staleCond+`)
+	`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -835,20 +847,31 @@ func (s *SQLiteStorage) RefreshLock(ctx context.Context, instanceID, workerID st
 	return nil
 }
 
-// CleanupStaleLocks cleans up expired locks and returns workflows to resume.
+// CleanupStaleLocks releases locks whose holder is gone and returns the
+// running workflows a worker should resume. A lock is stale when its lease
+// expired, or when the row carries no lease at all and has gone untouched for
+// a lease's worth of time (staleLockCond); a live holder's fresh lease is left
+// alone, so an instance still executing is never stolen.
+//
+// It clears only the rows it actually released, with the same staleness
+// condition in the UPDATE, so a lease another process installed between the
+// scan and the release is not cleared underneath it.
 func (s *SQLiteStorage) CleanupStaleLocks(ctx context.Context, timeoutSec int) ([]StaleWorkflowInfo, error) {
 	conn := s.getConn(ctx)
+
+	now := time.Now().UTC()
+	staleCond, staleArgs := sqliteLockTime.staleLockCond(now, leaseCutoff(now, timeoutSec), questionMarks)
 
 	// Find stale locks (limit to 100 to prevent memory spikes)
 	rows, err := conn.QueryContext(ctx, `
 		SELECT instance_id, workflow_name
 		FROM workflow_instances
-		WHERE locked_by IS NOT NULL
-		AND datetime(lock_expires_at) < datetime('now')
+		WHERE locked_by IS NOT NULL AND locked_by <> ''
+		AND `+staleCond+`
 		AND status IN ('running', 'waiting_for_event', 'waiting_for_timer')
 		AND framework = 'go'
 		LIMIT 100
-	`)
+	`, staleArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -862,18 +885,45 @@ func (s *SQLiteStorage) CleanupStaleLocks(ctx context.Context, timeoutSec int) (
 		}
 		stale = append(stale, info)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(stale) == 0 {
+		return nil, nil
+	}
+	runSweepSeam(ctx)
 
-	// Clear stale locks (only for 'go' framework)
+	// Clear the stale locks, re-applying the staleness condition so a lease
+	// installed after the scan survives.
+	ids := make([]string, len(stale))
+	for i, info := range stale {
+		ids[i] = info.InstanceID
+	}
+	placeholders := make([]string, len(ids))
+	for i := range ids {
+		placeholders[i] = "?"
+	}
+	clearArgs := make([]any, 0, len(ids)+len(staleArgs))
+	for _, id := range ids {
+		clearArgs = append(clearArgs, id)
+	}
+	clearArgs = append(clearArgs, staleArgs...)
 	_, err = conn.ExecContext(ctx, `
 		UPDATE workflow_instances
 		SET locked_by = NULL, locked_at = NULL, lock_expires_at = NULL, updated_at = datetime('now')
-		WHERE locked_by IS NOT NULL AND datetime(lock_expires_at) < datetime('now') AND framework = 'go'
-	`)
+		WHERE instance_id IN (`+strings.Join(placeholders, ",")+`)
+		AND locked_by IS NOT NULL AND locked_by <> ''
+		AND `+staleCond+`
+		AND framework = 'go'
+	`, clearArgs...)
 	if err != nil {
 		return nil, err
 	}
 
-	return stale, nil
+	// A row another process re-leased between the scan and the clear is not
+	// one this sweep released: report only the rows it actually cleared, so
+	// the caller resumes what it freed and leaves a live lease alone.
+	return onlyUnlocked(ctx, conn, stale, questionMarks)
 }
 
 // --- History Manager ---
