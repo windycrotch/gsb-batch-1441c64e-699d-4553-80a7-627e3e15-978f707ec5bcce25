@@ -318,6 +318,15 @@ func mainErr(ctx context.Context) error {
 		},
 		Storage: storage.NewClient(clientStorageImpl),
 	}
+	// With file-based storage each torrent's data lives under a directory named by its info hash.
+	// Removing that directory rolls back a failed or interrupted upload so a later request for the
+	// same info hash starts clean. Other storage backends fall back to marking the pieces not
+	// complete inside the upload handler.
+	if flags.FileDir != "" {
+		ch.DeleteTorrentData = func(ih metainfo.Hash) error {
+			return os.RemoveAll(filepath.Join(flags.FileDir, ih.HexString()))
+		}
+	}
 	if flags.ExpireTorrents {
 		ch.OnTorrentGrace = func(t *torrent.Torrent) {
 			ih := t.InfoHash()

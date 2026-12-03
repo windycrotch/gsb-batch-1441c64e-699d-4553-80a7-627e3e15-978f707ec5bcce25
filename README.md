@@ -68,6 +68,11 @@ There are several routes to interact with torrents:
 - `GET /fileState?ih=<infohash in hex>&path=<display path of file declared in torrent info>`. Returns [file state](https://godoc.org/github.com/anacrolix/torrent#File.State) encoded as JSON.
 - `POST /metainfo?ih=<infohash in hex>`. The request body is a bencoded metainfo, as typically appears in a `.torrent` file. The trackers and info bytes are applied to the torrent matching the info hash provided in the query. No fields in the metainfo are mandatory.
 - `GET /metainfo?ih=<infohash in hex>`. returns a .torrent file containing the hash info.
+- `POST /upload`. A `multipart/form-data` request with a `name` text field (the torrent name) and one or more `files` file fields. The server derives the info dictionary, hashes and stores every piece, and returns a `.torrent` file (`application/x-bittorrent`). The upload is an all-or-nothing, recoverable chain:
+  - Pieces are first written to a private per-request staging directory and hashed there. Nothing reaches the real storage until every piece has been staged successfully.
+  - Only after all pieces are committed to piece storage is the metainfo published (the metainfo cache and, if present, the running torrent), so `/data`, `/info` and `/metainfo` can never observe a torrent whose metainfo says "complete" while pieces are missing.
+  - If any write fails or the client aborts the request, the attempt is rolled back: staged files are deleted and any pieces already written are removed. The next request for the same info hash starts from a clean state and runs the whole flow again.
+  - Concurrent uploads of the same info hash are serialized. The visible metainfo and pieces always come from a single successful upload; they are never stitched together from two attempts.
 
 Wherever a `?ih=<infohash>` query parameter is expected, it can also be substituted by a `?magnet=<magnet URI>` parameter instead.
 
