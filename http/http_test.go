@@ -192,11 +192,21 @@ func mockCommands(mock *redigomock.Conn, commands []mockedCmd) {
 				cmd.ExpectStringSlice(item.Res.([]string)...)
 			case map[string]string:
 				cmd.ExpectMap(item.Res.(map[string]string))
+			case int:
+				cmd.Expect(item.Res.(int))
 			default:
 				// unknown type? that's a programming error
 
 		}
 	}
+}
+
+// mockDownloadCount registers a response for the EVAL command used by the
+// download counter. The command is matched on its name only (the Lua script
+// and the statistics keys are an implementation detail that the HTTP tests
+// should not have to know about).
+func mockDownloadCount(mock *redigomock.Conn, counted int) {
+	mock.GenericCommand("EVAL").Expect(counted)
 }
 
 // Wrapper around redigomock.ExpectationsWereMet() to return a slice of errors
@@ -507,6 +517,13 @@ func TestMirrorHandler3xx(t *testing.T) {
 			for i, commands := range tt.MockedCommands {
 				// Register mocked commands
 				mockCommands(ctx.MockedConn, commands)
+
+				// Register the download counter script. It is only reached
+				// when a redirection is issued, so only mock it for the 302
+				// cases.
+				if resp := tt.Response; resp != nil && resp.StatusCode == 302 {
+					mockDownloadCount(ctx.MockedConn, 1)
+				}
 
 				// Request the file
 				resp := doRequest(ctx.Server, "GET", testFile, tt.RequestHeaders)

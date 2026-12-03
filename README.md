@@ -157,6 +157,52 @@ By appending `?mirrorlist` to any file served by mirrorbits, you'll be able to g
 
 Mirror statistics are available by querying mirrorbits with the `?mirrorstats` argument. You can see a [live example here](https://get.videolan.org/?mirrorstats).
 
+## Download counting
+
+Mirrorbits counts a download when it issues a redirection. Ranged (sharded)
+requests are accounted for once per deduplication window
+(`SameDownloadInterval`), keyed by the client (IP + User-Agent), the identity
+of the file content (path, size, modtime and hashes) and the mirror the client
+is redirected to. As a consequence:
+
+* several chunks requested concurrently by the same client for the same file
+  are counted exactly once;
+* a new version of a file, or a change of the selected mirror, invalidates the
+  deduplication state and is counted as a new download;
+* downloads that happen while Redis is unavailable or still loading are
+  deduplicated in memory and queued, then backfilled once Redis is reachable
+  again. Backfilling is idempotent, so no download is counted twice. The queue
+  is bounded so a long outage cannot exhaust the process memory.
+
+Counters are written to Redis synchronously, so committed counts survive a
+restart. On shutdown the in-memory backlog is flushed one last time.
+
+### Verifying download counting with a local Redis
+
+The Redis integration tests exercise the actual Lua scripts and are skipped
+unless a server is reachable. To run them:
+
+```
+docker run --rm -d --name mirrorbits-test-redis -p 16379:6379 redis:7-alpine
+
+MIRRORBITS_TEST_REDIS=127.0.0.1:16379 \
+  go test -tags integration ./http/ -run TestRedisDownloadCounter -v
+```
+
+The tests select database 15 and flush it, so they never touch the data used by
+a real instance. Set `MIRRORBITS_TEST_REDIS_DB` to use another database and
+`MIRRORBITS_TEST_REDIS` to point at another server.
+
+To inspect the counters by hand after a test (or during a manual run), use the
+`redis-cli`:
+
+```
+docker exec -it mirrorbits-test-redis redis-cli -n 15 \
+  HGETALL STATS_FILE_$(date -u +%Y_%m_%d)
+docker exec -it mirrorbits-test-redis redis-cli -n 15 \
+  HGETALL STATS_MIRROR_$(date -u +%Y_%m_%d)
+```
+
 ## Clustering / High availability
 
 Multiple instances of mirrorbits can be started simultaneously on different servers, discovery of other nodes should be automatic as long as all the instances are connected to the same redis server. In addition to the clustering it is advised to use redis-sentinel to monitor the database and gracefully handle failover.

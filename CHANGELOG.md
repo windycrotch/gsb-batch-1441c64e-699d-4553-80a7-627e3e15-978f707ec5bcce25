@@ -1,3 +1,19 @@
+## Unreleased
+
+### BUGFIXES
+
+- Download counting: concurrent ranged (sharded) requests from the same client
+  no longer double-count a download; the deduplication check and the counter
+  increments are now atomic
+- Download counting: downloads that happen while Redis is unavailable or
+  loading are queued and backfilled once it recovers (idempotently, with a
+  bounded backlog), instead of being silently dropped
+- Download counting: the deduplication state is invalidated when the file
+  content or the selected mirror changes, so a new version of a file is
+  counted again
+- Download counting: daily statistics are now consistently keyed on the UTC
+  day, matching the date shown by the stats pages
+
 ## v0.6.2
 
 ### FEATURES

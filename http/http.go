@@ -4,8 +4,6 @@
 package http
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,7 +45,7 @@ type HTTP struct {
 	Listener       *net.Listener
 	server         *graceful.Server
 	serverStopChan <-chan struct{}
-	stats          *Stats
+	downloads      *DownloadCounter
 	cache          *mirrors.Cache
 	engine         mirrorSelection
 	Restarting     bool
@@ -72,7 +70,7 @@ func HTTPServer(redis *database.Redis, cache *mirrors.Cache) *HTTP {
 	h.templates.mirrorlist = template.Must(h.LoadTemplates("mirrorlist"))
 	h.templates.mirrorstats = template.Must(h.LoadTemplates("mirrorstats"))
 	h.cache = cache
-	h.stats = NewStats(redis)
+	h.downloads = NewDownloadCounter(redis)
 	h.engine = DefaultEngine{}
 	http.Handle("/", NewGzipHandler(h.requestDispatcher))
 
@@ -126,7 +124,7 @@ func (h *HTTP) Terminate() {
 	case <-h.serverStopChan:
 	}
 	/* Commit the latest recorded stats to the database */
-	h.stats.Terminate()
+	h.downloads.Terminate()
 }
 
 // StopChan returns a channel that notifies when the server is stopped
@@ -347,42 +345,15 @@ func (h *HTTP) mirrorHandler(w http.ResponseWriter, r *http.Request, ctx *Contex
 	if !ctx.IsMirrorlist() {
 		logs.LogDownload(resultRenderer.Type(), r.Method, status, results, err)
 		if len(mlist) > 0 && r.Method == "GET" && resultRenderer.Type() == "REDIRECT" {
-			timeout := GetConfig().SameDownloadInterval
-			if r.Header.Get("Range") == "" || timeout == 0 {
-				h.stats.CountDownload(mlist[0], fileInfo)
-			} else {
-				downloaderID := remoteIP+"/"+r.Header.Get("User-Agent")
-				hash := sha256.New()
-				hash.Write([]byte(downloaderID))
-				chk := hex.EncodeToString(hash.Sum(nil))
-
-				rconn := h.redis.Get()
-				defer rconn.Close()
-
-				tempKey := "DOWNLOADED_"+chk+"_"+urlPath
-
-				prev := ""
-				if h.redis.IsAtLeastVersion("6.2.0") {
-					// Get and set the key in one command.
-					prev, _ = redis.String(rconn.Do("SET", tempKey, 1, "GET", "EX", timeout))
-				} else {
-					prev, _ = redis.String(rconn.Do("GET", tempKey))
-				}
-				if prev == "" {
-					// Only count partial requests as a new download if
-					// we haven't had any recently from the same client
-					// (i.e. same (IP, user-agent) hash). This prevents
-					// from counting multiple times a single client
-					// downloading a single file in pieces, such as
-					// torrent clients when files are used as web seeds.
-					h.stats.CountDownload(mlist[0], fileInfo)
-				}
-
-				if ! h.redis.IsAtLeastVersion("6.2.0") {
-					// Set the key anyway to reset the timer.
-					rconn.Send("SET", tempKey, 1, "EX", timeout)
-				}
+			// Ranged requests are counted at most once per deduplication
+			// window for a given (client, file content, mirror) triple. Non
+			// ranged requests are always counted.
+			window := time.Duration(GetConfig().SameDownloadInterval) * time.Second
+			if r.Header.Get("Range") == "" {
+				window = 0
 			}
+			downloaderID := remoteIP + "/" + r.Header.Get("User-Agent")
+			h.downloads.CountDownload(mlist[0], fileInfo, downloaderID, window)
 		}
 	}
 
@@ -450,7 +421,7 @@ func (h *HTTP) fileStatsHandler(w http.ResponseWriter, r *http.Request, ctx *Con
 	}
 
 	if len(req) == 0 || req[0] == "" {
-		fkey := fmt.Sprintf("STATS_FILE_%s", time.Now().Format("2006_01_02"))
+		fkey := fmt.Sprintf("STATS_FILE_%s", time.Now().UTC().Format("2006_01_02"))
 
 		rconn.Send("MULTI")
 
