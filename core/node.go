@@ -1,6 +1,10 @@
 package core
 
-import "github.com/pojol/braid/lib/tracer"
+import (
+	"time"
+
+	"github.com/pojol/braid/lib/tracer"
+)
 
 /*
 	init - 初始化进程
@@ -22,6 +26,17 @@ type NodeParm struct {
 
 	Ip   string
 	Port int
+
+	// ExitTimeout bounds the whole graceful shutdown. Zero means the default.
+	ExitTimeout time.Duration
+
+	// DrainTimeout bounds how long accepted in-flight calls may finish during
+	// shutdown. Zero means the default.
+	DrainTimeout time.Duration
+
+	// CallTimeout bounds how long a synchronous Call waits for its message
+	// chain to drain. Zero means the default.
+	CallTimeout time.Duration
 
 	Tracer tracer.ITracer
 
@@ -78,5 +93,27 @@ func NodeWithPort(port int) NodeOption {
 func NodeWithTracer(t tracer.ITracer) NodeOption {
 	return func(np *NodeParm) {
 		np.Tracer = t
+	}
+}
+
+// NodeWithDrainTimeout sets how long accepted in-flight calls may finish during
+// graceful shutdown.
+func NodeWithDrainTimeout(d time.Duration) NodeOption {
+	return func(np *NodeParm) {
+		np.DrainTimeout = d
+	}
+}
+
+// NodeWithExitTimeout bounds the whole graceful shutdown.
+func NodeWithExitTimeout(d time.Duration) NodeOption {
+	return func(np *NodeParm) {
+		np.ExitTimeout = d
+	}
+}
+
+// NodeWithCallTimeout bounds how long a synchronous Call waits for its chain.
+func NodeWithCallTimeout(d time.Duration) NodeOption {
+	return func(np *NodeParm) {
+		np.CallTimeout = d
 	}
 }

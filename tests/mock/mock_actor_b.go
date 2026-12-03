@@ -15,6 +15,11 @@ import (
 var MockBTccValue = 11
 var BechmarkCallReceivedMessageCount int64
 
+// Shutdown test counters. They let the acceptance sample observe whether an
+// in-flight call actually started and completed during the drain window.
+var SlowCallStartedCount int64
+var SlowCallCompletedCount int64
+
 type mockActorB struct {
 	*actor.Runtime
 	tcc *TCC
@@ -29,6 +34,18 @@ func newMockB(p core.IActorBuilder) core.IActor {
 
 func (a *mockActorB) Init(ctx context.Context) {
 	a.Runtime.Init(ctx)
+
+	a.OnEvent("slow", func(ctx core.ActorContext) core.IChain {
+		return &actor.DefaultChain{
+			Handler: func(w *msg.Wrapper) error {
+				atomic.AddInt64(&SlowCallStartedCount, 1)
+				time.Sleep(time.Duration(msg.GetReqCustomField[int64](w, "delay_ms")) * time.Millisecond)
+				atomic.AddInt64(&SlowCallCompletedCount, 1)
+				w.ToBuilder().WithResCustomFields(msg.Attr{Key: "slow", Value: "done"})
+				return nil
+			},
+		}
+	})
 
 	a.OnEvent("clac", func(ctx core.ActorContext) core.IChain {
 		return &actor.DefaultChain{

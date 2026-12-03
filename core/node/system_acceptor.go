@@ -2,6 +2,7 @@ package node
 
 import (
 	context "context"
+	"errors"
 	fmt "fmt"
 	"runtime"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 	"github.com/pojol/braid/router/msg"
 
 	realgrpc "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
 )
@@ -92,23 +95,37 @@ func (acceptor *Acceptor) Exit() {
 
 // acceptor routing
 func (s *listen) Routing(ctx context.Context, req *router.RouteReq) (*router.RouteRes, error) {
-	res := &router.RouteRes{}
-
+	// Isolate the inbound call from any wait group carried by the transport
+	// context: the routing request owns its own in-flight bookkeeping.
 	ctx = context.WithValue(ctx, msg.WaitGroupKey{}, &warpwaitgroup.WrapWaitGroup{})
 
 	routermsg := msg.NewBuilder(ctx).Build()
 	routermsg.Req = req.Msg
 	routermsg.Req.Header.PrevActorType = "GrpcAcceptor"
 
-	err := s.sys.Call(
-		req.Msg.Header.TargetActorID,
-		req.Msg.Header.TargetActorType,
-		req.Msg.Header.Event, routermsg)
-
+	// Route applies the node lifecycle gate: an exiting node rejects the
+	// request with a recognizable error instead of dropping it or answering
+	// with an empty response.
+	mw, err := s.sys.Route(ctx, routermsg)
 	if err != nil {
 		log.WarnF("listen routing %v err %v", req.Msg.Header.Event, err.Error())
+
+		switch {
+		case errors.Is(err, core.ErrNodeExiting):
+			// FailedPrecondition is deliberate: a dead node surfaces as
+			// Unavailable at the client, so callers can tell "the node is
+			// exiting" apart from "the node no longer exists".
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		case errors.Is(err, core.ErrNodeDrainTimeout):
+			return nil, status.Error(codes.DeadlineExceeded, err.Error())
+		case errors.Is(err, core.ErrActorClosed):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		default:
+			return nil, status.Error(codes.Internal, err.Error())
+		}
 	}
 
-	res.Msg = routermsg.Res
+	res := &router.RouteRes{}
+	res.Msg = mw.Res
 	return res, nil
 }

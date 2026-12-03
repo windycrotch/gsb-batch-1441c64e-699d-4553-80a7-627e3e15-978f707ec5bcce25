@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,25 @@ type Runtime struct {
 	shutdownCh   chan struct{}
 	chains       map[string]core.IChain
 	recovery     RecoveryFunc
+
+	// acceptMu serializes message acceptance against the closed-state
+	// transition. A message is only added to the queue (and to the caller's
+	// wait group) while the actor is still accepting; once the actor stops
+	// accepting, every subsequent message is rejected without touching the
+	// wait group, so a caller can never be left waiting on a message that will
+	// never be processed.
+	acceptMu sync.Mutex
+
+	// active counts messages currently being executed by the update loop, so
+	// the shutdown check can wait for handlers that were already popped off
+	// the queue.
+	active int32
+
+	exitOnce   sync.Once
+	finishOnce sync.Once
+	// checkCloseOnce starts the drain watcher exactly once, no matter whether
+	// the shutdown signal is observed by the update loop or by ExitWithTimeout.
+	checkCloseOnce sync.Once
 
 	timers    map[core.ITimer]struct{}
 	timerChan chan core.ITimer
@@ -110,6 +130,15 @@ func (a *Runtime) OnTimer(dueTime int64, interval int64, f func(interface{}) err
 			a.timerChan <- info
 		}
 
+		// interval == 0 means "run once": there is nothing to tick, so do not
+		// construct a zero-interval ticker (which panics).
+		if info.interval <= 0 {
+			if info.dueTime == 0 {
+				a.timerChan <- info
+			}
+			return
+		}
+
 		info.ticker = time.NewTicker(info.interval)
 
 		for {
@@ -177,14 +206,23 @@ func (a *Runtime) Received(mw *msg.Wrapper) error {
 		}
 	}
 
+	// Acceptance and the transition to "not accepting" are serialized: either
+	// the message is queued and counted, or it is rejected and the caller's
+	// wait group is left untouched. There is no window where a message is
+	// counted but never processed.
+	a.acceptMu.Lock()
 	if atomic.LoadInt32(&a.closed) != 0 {
+		a.acceptMu.Unlock()
 		// Actor已关闭，不处理消息，也不增加计数器
 		log.WarnF("actor %v is closed, message %v will be ignored", a.Id, mw.Req.Header.Event)
-		return fmt.Errorf("actor %v is closed", a.Id)
+		return fmt.Errorf("%w: actor %v", core.ErrActorClosed, a.Id)
 	}
 
-	mw.GetWg().Add(1)
+	if wg := mw.GetWg(); wg != nil {
+		wg.Add(1)
+	}
 	a.q.Push(mw)
+	a.acceptMu.Unlock()
 
 	return nil
 }
@@ -278,27 +316,9 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 }
 
 func (a *Runtime) update() {
-	checkClose := func() {
-		timeout := time.After(10 * time.Second)
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-
-		for !a.q.Empty() || !a.reenterQueue.Empty() {
-			select {
-			case <-timeout:
-				log.WarnF("[braid.actor] %s force close due to timeout waiting for queue to empty remaining %v", a.Id, a.q.Count())
-				goto ForceClose
-			case <-ticker.C:
-				continue
-			}
-		}
-
-	ForceClose:
-		if atomic.CompareAndSwapInt32(&a.closed, 1, 2) {
-			log.InfoF("[braid.actor] %s closing channel", a.Id)
-			close(a.closeCh)
-		}
-	}
+	// Local copy that is nilled out once the shutdown signal has been observed,
+	// so the closed channel does not make select spin.
+	shutdownCh := a.shutdownCh
 
 	for {
 		select {
@@ -318,11 +338,22 @@ func (a *Runtime) update() {
 				}
 			}()
 		case <-a.q.C:
+			// Count the message as active before removing it from the queue:
+			// otherwise there is a window where it is neither queued nor
+			// active, and the drain watcher could conclude the actor is idle
+			// while a handler is about to run.
+			atomic.AddInt32(&a.active, 1)
+
 			msgInterface := a.q.Pop()
+			if msgInterface == nil {
+				atomic.AddInt32(&a.active, -1)
+				continue
+			}
 
 			mw, ok := msgInterface.(*msg.Wrapper)
 			if !ok {
 				log.WarnF("actor %v received non-Message type %v", a.Id, reflect.TypeOf(msgInterface))
+				atomic.AddInt32(&a.active, -1)
 				continue
 			}
 
@@ -332,7 +363,10 @@ func (a *Runtime) update() {
 						a.recovery(r)
 					}
 
-					mw.GetWg().Done()
+					if wg := mw.GetWg(); wg != nil {
+						wg.Done()
+					}
+					atomic.AddInt32(&a.active, -1)
 				}()
 
 				if chain, ok := a.chains[mw.Req.Header.Event]; ok {
@@ -351,27 +385,143 @@ func (a *Runtime) update() {
 				reenterMsg.action(reenterMsg.msg.(*msg.Wrapper))
 			}
 
-		case <-a.shutdownCh:
-			if atomic.CompareAndSwapInt32(&a.closed, 0, 1) {
-				log.DebugF("[braid.actor] %s exiting check close %v", a.Id, atomic.LoadInt32(&a.closed))
-				go checkClose()
-			}
+		case <-shutdownCh:
+			// Stop accepting new messages atomically with the state flip, so
+			// any message either got accepted before this point (and will be
+			// drained) or is rejected and never counted.
+			a.stopAccepting()
+			a.checkCloseOnce.Do(func() { go a.checkClose() })
+			shutdownCh = nil // no longer select on a closed channel
 		case <-a.closeCh:
 			log.DebugF("[braid.actor] %s exiting closed", a.Id)
+			// This goroutine is the only queue consumer, so it must give back
+			// the wait count for any message abandoned by a forced close: such
+			// a message was accepted (the caller's wait count was incremented)
+			// but will never be executed, and without the Done the caller would
+			// block forever. On a normal drain the queue is already empty.
+			a.drainAbandoned()
 			return
 		}
 	}
 }
 
-func (a *Runtime) Exit() {
-	log.DebugF("[braid.actor] %s exiting state %v remaining msg %v", a.Id, atomic.LoadInt32(&a.closed), a.q.Count())
-	close(a.shutdownCh) // 发送关闭信号
-	<-a.closeCh         // 等待所有消息处理完毕
-
-	for t := range a.timers {
-		a.CancelTimer(t)
+// drainAbandoned releases the wait count of messages still queued when the
+// actor stops for good.
+func (a *Runtime) drainAbandoned() {
+	for {
+		queued := a.q.Pop()
+		if queued == nil {
+			return
+		}
+		mw, ok := queued.(*msg.Wrapper)
+		if !ok {
+			continue
+		}
+		if mw.Err == nil {
+			mw.Err = fmt.Errorf("%w: actor %v forced closed before processing event %v", core.ErrActorClosed, a.Id, mw.Req.Header.Event)
+		}
+		if wg := mw.GetWg(); wg != nil {
+			wg.Done()
+		}
 	}
-	//a.timerWg.Wait()
+}
 
-	log.InfoF("[braid.actor] %s has exited", a.Id)
+func (a *Runtime) Exit() {
+	// Backward-compatible unbounded exit: wait for the queue to drain, bounded
+	// only by the runtime's own force-close timer.
+	a.exitWithTimeout(0)
+}
+
+// stopAccepting atomically flips the actor from accepting to not-accepting.
+// Because it does not need the update loop to observe shutdownCh, it works
+// even while a message handler is executing for a long time.
+func (a *Runtime) stopAccepting() {
+	a.acceptMu.Lock()
+	if atomic.CompareAndSwapInt32(&a.closed, 0, 1) {
+		log.DebugF("[braid.actor] %s stopped accepting messages", a.Id)
+		a.checkCloseOnce.Do(func() { go a.checkClose() })
+	}
+	a.acceptMu.Unlock()
+}
+
+// checkClose waits for the queue to empty and then closes closeCh, unblocking
+// the update loop. Empty checks and the final transition are done under
+// acceptMu so a message accepted concurrently cannot be missed.
+func (a *Runtime) checkClose() {
+	timeout := time.After(10 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		a.acceptMu.Lock()
+		empty := a.q.Empty() && a.reenterQueue.Empty() && atomic.LoadInt32(&a.active) == 0
+		a.acceptMu.Unlock()
+
+		if empty {
+			break
+		}
+
+		select {
+		case <-timeout:
+			log.WarnF("[braid.actor] %s force close due to timeout waiting for queue to empty remaining %v", a.Id, a.q.Count())
+			goto ForceClose
+		case <-ticker.C:
+			continue
+		}
+	}
+
+ForceClose:
+	if atomic.CompareAndSwapInt32(&a.closed, 1, 2) {
+		log.InfoF("[braid.actor] %s closing channel", a.Id)
+		close(a.closeCh)
+	}
+}
+
+// ExitWithTimeout stops accepting new messages and waits at most timeout for
+// the queue to drain. It returns false if handlers were still running when the
+// timeout expired; the actor has already stopped accepting messages either way,
+// so it is logically exited even if a handler keeps running in the background.
+func (a *Runtime) ExitWithTimeout(timeout time.Duration) bool {
+	return a.exitWithTimeout(timeout)
+}
+
+func (a *Runtime) exitWithTimeout(timeout time.Duration) bool {
+	log.DebugF("[braid.actor] %s exiting state %v remaining msg %v", a.Id, atomic.LoadInt32(&a.closed), a.q.Count())
+
+	// Flip to "not accepting" synchronously. The update loop may be busy
+	// running a long handler and unable to observe shutdownCh, but new
+	// messages must already be rejected.
+	a.stopAccepting()
+
+	a.exitOnce.Do(func() {
+		close(a.shutdownCh) // 发送关闭信号
+	})
+
+	drained := true
+	if timeout > 0 {
+		select {
+		case <-a.closeCh:
+		case <-time.After(timeout):
+			drained = false
+			log.WarnF("[braid.actor] %s exit timeout after %v, %d messages still queued; handler continues in background",
+				a.Id, timeout, a.q.Count())
+		}
+	} else {
+		<-a.closeCh // 等待所有消息处理完毕
+	}
+
+	a.finishOnce.Do(func() {
+		for t := range a.timers {
+			a.CancelTimer(t)
+		}
+		//a.timerWg.Wait()
+	})
+
+	if drained {
+		log.InfoF("[braid.actor] %s has exited", a.Id)
+	} else {
+		log.InfoF("[braid.actor] %s stopped accepting messages", a.Id)
+	}
+
+	return drained
 }

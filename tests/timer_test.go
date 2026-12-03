@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,7 +87,17 @@ func TestActorTimer1(t *testing.T) {
 		core.NodeWithFactory(factory),
 	)
 
+	atomic.StoreInt32(&tick1, 0)
+	atomic.StoreInt32(&tick2, 0)
+	atomic.StoreInt32(&tick3, 0)
+	atomic.StoreInt32(&tick4, 0)
+	atomic.StoreInt32(&tick5, 0)
 	nod.Init()
+	t.Cleanup(func() {
+		wg := sync.WaitGroup{}
+		nod.System().Exit(&wg)
+		wg.Wait()
+	})
 
 	t.Run("tick1", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -116,7 +127,17 @@ func TestActorTimer2(t *testing.T) {
 		core.NodeWithFactory(factory),
 	)
 
+	atomic.StoreInt32(&tick1, 0)
+	atomic.StoreInt32(&tick2, 0)
+	atomic.StoreInt32(&tick3, 0)
+	atomic.StoreInt32(&tick4, 0)
+	atomic.StoreInt32(&tick5, 0)
 	nod.Init()
+	t.Cleanup(func() {
+		wg := sync.WaitGroup{}
+		nod.System().Exit(&wg)
+		wg.Wait()
+	})
 
 	t.Run("tick2", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -147,7 +168,17 @@ func TestActorTimer3(t *testing.T) {
 		core.NodeWithFactory(factory),
 	)
 
+	atomic.StoreInt32(&tick1, 0)
+	atomic.StoreInt32(&tick2, 0)
+	atomic.StoreInt32(&tick3, 0)
+	atomic.StoreInt32(&tick4, 0)
+	atomic.StoreInt32(&tick5, 0)
 	nod.Init()
+	t.Cleanup(func() {
+		wg := sync.WaitGroup{}
+		nod.System().Exit(&wg)
+		wg.Wait()
+	})
 
 	t.Run("tick3", func(t *testing.T) {
 		time.Sleep(time.Second * 5)
@@ -179,7 +210,17 @@ func TestActorTimer4(t *testing.T) {
 		core.NodeWithFactory(factory),
 	)
 
+	atomic.StoreInt32(&tick1, 0)
+	atomic.StoreInt32(&tick2, 0)
+	atomic.StoreInt32(&tick3, 0)
+	atomic.StoreInt32(&tick4, 0)
+	atomic.StoreInt32(&tick5, 0)
 	nod.Init()
+	t.Cleanup(func() {
+		wg := sync.WaitGroup{}
+		nod.System().Exit(&wg)
+		wg.Wait()
+	})
 
 	t.Run("tick4", func(t *testing.T) {
 		time.Sleep(time.Second * 3)
@@ -208,7 +249,17 @@ func TestActorTimer5(t *testing.T) {
 		core.NodeWithFactory(factory),
 	)
 
+	atomic.StoreInt32(&tick1, 0)
+	atomic.StoreInt32(&tick2, 0)
+	atomic.StoreInt32(&tick3, 0)
+	atomic.StoreInt32(&tick4, 0)
+	atomic.StoreInt32(&tick5, 0)
 	nod.Init()
+	t.Cleanup(func() {
+		wg := sync.WaitGroup{}
+		nod.System().Exit(&wg)
+		wg.Wait()
+	})
 
 	t.Run("tick5", func(t *testing.T) {
 		time.Sleep(time.Second * 3)

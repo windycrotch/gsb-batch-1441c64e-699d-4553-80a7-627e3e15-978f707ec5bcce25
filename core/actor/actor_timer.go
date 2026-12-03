@@ -23,7 +23,9 @@ func (t *TimerInfo) Stop() bool {
 		return false
 	}
 	t.active.Store(false)
-	t.ticker.Stop()
+	if t.ticker != nil {
+		t.ticker.Stop()
+	}
 
 	return true
 }
@@ -43,6 +45,12 @@ func (t *TimerInfo) Reset(interval time.Duration) bool {
 	t.active.Store(true)
 	t.nextTick.Store(time.Now().Add(t.interval))
 
+	if t.ticker == nil {
+		// The timer was registered as a one-shot (interval 0), so it never
+		// created a ticker; create one now that it has a real interval.
+		t.ticker = time.NewTicker(t.interval)
+		return true
+	}
 	t.ticker.Reset(t.interval)
 	return true
 }

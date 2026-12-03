@@ -29,8 +29,17 @@ func BuildProcessWithOption(opts ...core.NodeOption) core.INode {
 		opt(&p)
 	}
 
+	callTimeout := p.CallTimeout
+	if callTimeout <= 0 {
+		callTimeout = defaultCallTimeout
+	}
+	drainTimeout := p.DrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = defaultDrainTimeout
+	}
+
 	pcs = &process{
-		sys: buildSystemWithOption(p.ID, p.Ip, p.Port, p.Loader, p.Factory, p.Tracer),
+		sys: buildSystemWithLifecycle(p.ID, p.Ip, p.Port, callTimeout, drainTimeout, p.Loader, p.Factory, p.Tracer),
 		p:   p,
 	}
 
@@ -62,12 +71,19 @@ func (pn *process) WaitClose() {
 	s := <-ch
 	log.InfoF("Received signal %v, initiating graceful shutdown...", s)
 
+	exitTimeout := pn.p.ExitTimeout
+	if exitTimeout <= 0 {
+		exitTimeout = 30 * time.Second
+	}
+
 	// Create a WaitGroup and a context with timeout
 	var wg sync.WaitGroup
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
 	defer cancel()
 
-	// Call the system's shutdown method with the WaitGroup
+	// Exit drives the ordered shutdown: enter the exiting state, drain
+	// in-flight calls, stop the listener, exit actors, then clean the
+	// address book.
 	pn.sys.Exit(&wg)
 
 	// Create a channel to signal when all actors have finished
@@ -84,7 +100,7 @@ func (pn *process) WaitClose() {
 	case <-done:
 		log.InfoF("All actors have shut down gracefully. Exiting process.")
 	case <-ctx.Done():
-		log.InfoF("Shutdown timed out after 30 seconds. Force exiting.")
+		log.WarnF("Shutdown timed out after %v. Force exiting.", exitTimeout)
 	}
 
 	// Perform any final cleanup if necessary

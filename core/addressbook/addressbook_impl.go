@@ -323,53 +323,93 @@ func (ab *AddressBook) GetActorTypeCount(ctx context.Context, actorType string) 
 func (ab *AddressBook) Clear(ctx context.Context) error {
 	mid, err := dismutex.Lock(ctx, ab.NodeID)
 	if err != nil {
-		return fmt.Errorf("addressbook.register get distributed mutex err %v", err.Error())
+		return fmt.Errorf("addressbook.clear get distributed mutex err %v", err.Error())
 	}
 	defer dismutex.Unlock(ctx, ab.NodeID, mid)
 
-	// 获取该节点的所有 actor 信息
+	// Snapshot the actors this node knows about locally. This is the
+	// authoritative set to remove: after local actors have exited it must not
+	// leave any record pointing at this closed node behind.
+	ab.RLock()
+	localIDs := make([]string, 0, len(ab.IDMap))
+	for id := range ab.IDMap {
+		localIDs = append(localIDs, id)
+	}
+	ab.RUnlock()
+
+	pipe := trdredis.Pipeline()
+	removed := 0
+
+	// Remove every actor record by id. HGet is required to also drop the
+	// per-type set member and to decrement the node weight.
+	for _, id := range localIDs {
+		addrJSON, err := trdredis.HGet(ctx, def.RedisAddressbookIDField, id).Result()
+		if err != nil {
+			continue // already gone, or unreadable: nothing to clean for it
+		}
+
+		var actor core.AddressInfo
+		if err := json.Unmarshal([]byte(addrJSON), &actor); err != nil {
+			continue
+		}
+		if actor.Node != ab.NodeID {
+			continue
+		}
+
+		log.InfoF("addressbook clear node %v actor %v", ab.NodeID, actor.ActorId)
+		pipe.HDel(ctx, def.RedisAddressbookIDField, actor.ActorId)
+		pipe.SRem(ctx, fmt.Sprintf(def.RedisAddressbookTyField+"%s", actor.ActorTy), addrJSON)
+		removed++
+	}
+
+	// Sweep any leftover record in the per-type sets that still points at this
+	// node (e.g. records written by an actor that was never tracked locally).
 	nodeKey := makeNodeKey(ab.NodeID)
 	actorInfos, err := trdredis.HGetAll(ctx, nodeKey).Result()
 	if err != nil {
 		return fmt.Errorf("failed to get actor infos: %w", err)
 	}
-
-	pipe := trdredis.Pipeline()
-
-	// 删除该节点的所有 actor 信息
 	for actorType := range actorInfos {
 		if actorType == "total_weight" {
 			continue
 		}
 		actorTypeKey := fmt.Sprintf(def.RedisAddressbookTyField+"%s", actorType[6:]) // 去掉 "actor:" 前缀
 
-		// 获取该类型的所有 actor
 		actors, err := trdredis.SMembers(ctx, actorTypeKey).Result()
 		if err != nil {
 			return fmt.Errorf("failed to get actors of type %s: %w", actorType, err)
 		}
-
 		for _, actorJSON := range actors {
 			var actor core.AddressInfo
 			if err := json.Unmarshal([]byte(actorJSON), &actor); err != nil {
 				continue
 			}
 			if actor.Node == ab.NodeID {
-				log.InfoF("addressbook clear node %v actor %v", ab.NodeID, actor.ActorId)
+				log.InfoF("addressbook clear node %v stale actor %v", ab.NodeID, actor.ActorId)
 				pipe.SRem(ctx, actorTypeKey, actorJSON)
 				pipe.HDel(ctx, def.RedisAddressbookIDField, actor.ActorId)
+				removed++
 			}
 		}
 	}
 
+	// Finally drop the node's weight record and node entry.
 	pipe.Del(ctx, nodeKey)
 	pipe.HDel(ctx, def.RedisAddressbookNodesField, ab.NodeID)
 
 	// 执行 pipeline
-	_, err = pipe.Exec(ctx)
-	if err != nil {
+	if _, err = pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("failed to clear node data: %w", err)
 	}
 
+	// Only forget local ids once Redis accepted the deletions, so a failed
+	// cleanup keeps the ids around for a retry.
+	ab.Lock()
+	for _, id := range localIDs {
+		delete(ab.IDMap, id)
+	}
+	ab.Unlock()
+
+	log.InfoF("addressbook clear node %v removed %v records", ab.NodeID, removed)
 	return nil
 }

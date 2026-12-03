@@ -56,6 +56,11 @@ func TestReenter(t *testing.T) {
 		nod.System().Call("mocka", "mocka", "timeout", m)
 		time.Sleep(time.Second * 4)
 		assert.NotNil(t, m.Err) // 应该返回actor不存在错误
+
+		// The mock handler itself sleeps 5s; wait for it to actually finish
+		// before the next subtest, otherwise the "chain" call queues behind it
+		// and cannot complete within its 1s window.
+		time.Sleep(time.Second * 2)
 	})
 
 	t.Run("Timeout chain", func(t *testing.T) {

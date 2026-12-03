@@ -149,7 +149,14 @@ type IActor interface {
 
 	Context() ActorContext
 
+	// Exit stops accepting messages and waits for the queue to drain.
 	Exit()
+
+	// ExitWithTimeout stops accepting messages immediately and waits at most
+	// timeout for already-accepted messages to finish. It reports whether the
+	// actor drained fully. Even when it returns false the actor no longer
+	// accepts messages, so it is logically exited.
+	ExitWithTimeout(timeout time.Duration) bool
 }
 
 type IActorLoader interface {
