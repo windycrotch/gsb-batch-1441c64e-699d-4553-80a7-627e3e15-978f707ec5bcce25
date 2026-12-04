@@ -110,11 +110,47 @@ func New(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(cfg.Data, 0o700); err != nil {
 		return nil, fmt.Errorf("server: data directory: %w", err)
 	}
-	return &Server{cfg: cfg, st: &store{dir: cfg.Data}, locks: map[string]*sync.Mutex{},
+	srv := &Server{cfg: cfg, st: &store{dir: cfg.Data}, locks: map[string]*sync.Mutex{},
 		nonces: map[string]nonceRec{}, tokens: map[string]tokenRec{},
 		authLimit: newLimiter(30, time.Minute), pairLimit: newLimiter(5, time.Minute),
 		recoveryLimit: newLimiter(5, time.Minute), recoveryDaily: newLimiter(20, 24*time.Hour),
-		accountLimit: newLimiter(10, time.Hour)}, nil
+		accountLimit: newLimiter(10, time.Hour)}
+	if err := srv.reconcileOnOpen(); err != nil {
+		return nil, fmt.Errorf("server: data directory: %w", err)
+	}
+	return srv, nil
+}
+
+// reconcileOnOpen re-aligns every account record with a version file left
+// durable by a request that crashed before saving the record (or whose
+// saveAccount failed): the account must never stay behind a version file its
+// next retry would be unable to advance past. It runs once per process on the
+// data directory, before the handler accepts traffic, so it needs no locks.
+func (s *Server) reconcileOnOpen() error {
+	entries, err := os.ReadDir(s.st.path("accounts"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !accountRE.MatchString(e.Name()) {
+			continue
+		}
+		a, err := s.st.loadAccount(e.Name())
+		if err != nil {
+			continue // an account that cannot be parsed is left untouched for the operator
+		}
+		advanced, err := s.st.reconcileAccount(a)
+		if err != nil {
+			return err
+		}
+		if advanced {
+			fmt.Fprintf(s.cfg.Log, "startup: account %s re-aligned to version %d after an interrupted write\n", a.ID, a.Version)
+		}
+	}
+	return nil
 }
 
 // AuthMessage is what a device signs to get a token (remote.AuthMessage).
@@ -511,6 +547,10 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	acctID, err := s.st.accountOfDevice(in.DeviceID)
 	if err != nil {
+		if s.st.isRevoked(in.DeviceID) {
+			fail(w, 403, "device_revoked", "this device was revoked")
+			return
+		}
 		fail(w, 401, "unauthorized", "unknown device")
 		return
 	}
@@ -521,10 +561,20 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d, ok := a.Devices[in.DeviceID]
+	if !ok {
+		// The index is stale or the device was revoked; a revoked id keeps its
+		// marker so the client learns device_revoked, not an ambiguous 401.
+		if s.st.isRevoked(in.DeviceID) {
+			fail(w, 403, "device_revoked", "this device was revoked")
+			return
+		}
+		fail(w, 401, "unauthorized", "unknown device")
+		return
+	}
 	pub, okPub := unb64(d.SignPub, ed25519.PublicKeySize)
 	nonce, _ := base64.StdEncoding.DecodeString(in.Nonce)
 	sig, _ := base64.StdEncoding.DecodeString(in.Sig)
-	if !ok || !okPub || !ed25519.Verify(pub, AuthMessage(s.cfg.PublicURL, nonce), sig) {
+	if !okPub || !ed25519.Verify(pub, AuthMessage(s.cfg.PublicURL, nonce), sig) {
 		fail(w, 401, "unauthorized", "invalid signature")
 		return
 	}
@@ -602,6 +652,29 @@ func (s *Server) putVault(w http.ResponseWriter, r *http.Request, c caller) {
 	if err != nil {
 		fail(w, 404, "not_found", "no account")
 		return
+	}
+	// A device revoked while it still held a token must not finish a write:
+	// revocation removes it from the account, and the check happens under the
+	// same per-account lock deleteSelf takes, so the two cannot interleave.
+	if _, member := a.Devices[c.device]; !member {
+		fail(w, 403, "device_revoked", "this device was revoked")
+		return
+	}
+	// A previous attempt may have made the next-version file durable and then
+	// lost the account save (a failed disk, or a crash). When the client retries
+	// with the SAME base_version and the SAME blob, catch the record up to that
+	// file instead of answering a permanent 409. The version advances exactly
+	// once (the file is never rewritten) and only an idempotent retry is
+	// adopted: a different blob at the same version is a competing write and
+	// goes through the normal compare-and-swap below.
+	if in.BaseVersion == a.Version {
+		if aligned, rerr := s.st.reconcileAccountWithBlob(a, in.Blob); rerr != nil {
+			fail(w, 500, "internal", "store failed")
+			return
+		} else if aligned {
+			reply(w, 200, map[string]any{"version": a.Version})
+			return
+		}
 	}
 	if in.BaseVersion != a.Version {
 		reply(w, 409, map[string]any{"version": a.Version, "error": map[string]any{"code": "conflict", "message": "a newer version exists"}})

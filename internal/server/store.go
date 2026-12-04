@@ -55,6 +55,13 @@ type store struct {
 	pendingDev map[string]bool
 }
 
+// saveAccountFile is the account-record write primitive; tests replace it to
+// inject the "version file durable, account save failed" fault (the seam
+// mirrors filemerge.renameFile). Production behaviour is plain writeJSON.
+var saveAccountFile = func(s *store, a *account) error {
+	return writeJSON(s.path("accounts", a.ID, "account.json"), a)
+}
+
 func (s *store) path(parts ...string) string {
 	return filepath.Join(append([]string{s.dir}, parts...)...)
 }
@@ -121,7 +128,54 @@ func (s *store) loadAccount(id string) (*account, error) {
 }
 
 func (s *store) saveAccount(a *account) error {
-	return writeJSON(s.path("accounts", a.ID, "account.json"), a)
+	return saveAccountFile(s, a)
+}
+
+// reconcileAccount aligns the account record with the version files on disk
+// after a crash between putVersion and saveAccount: when the record's version
+// lags behind exactly one next-version file, that file is the durable result
+// of a request whose answer was lost, so the record catches up to it. It
+// never moves the record backwards and never invents a version the client did
+// not label (the blob's AAD must name the account, this exact version and the
+// account's current generation — a rekey blob labels generation+1, so a
+// crashed rekey's file is left for its retry to overwrite rather than
+// advancing the version under the old generation). Returns whether the
+// record was advanced.
+func (s *store) reconcileAccount(a *account) (bool, error) {
+	return s.reconcileAccountWithBlob(a, "")
+}
+
+// reconcileAccountWithBlob is reconcileAccount for the retry path: when
+// wantBlob is non-empty the durable file must hold that exact blob, so only
+// the same request's idempotent retry is adopted. A different blob at the same
+// version is a competing write, not a retry, and the caller falls through to
+// the normal compare-and-swap (which overwrites the file) instead of letting
+// two different requests both report success.
+func (s *store) reconcileAccountWithBlob(a *account, wantBlob string) (bool, error) {
+	vs, err := s.versions(a.ID)
+	if err != nil {
+		return false, err
+	}
+	next := a.Version + 1
+	for _, v := range vs {
+		if v != next {
+			continue
+		}
+		blob, err := s.getVersion(a.ID, v)
+		if err != nil {
+			return false, err
+		}
+		if wantBlob != "" && blob != wantBlob {
+			continue // a competing writer's durable file; not this request's retry
+		}
+		acct, gen, ver, ok := blobAAD(blob)
+		if !ok || acct != a.ID || gen != a.Generation || ver != v {
+			continue // an unlabelled/rekey/orphan file is left for the retry to overwrite
+		}
+		a.Version = v
+		return true, s.saveAccount(a)
+	}
+	return false, nil
 }
 
 func (s *store) accountOfDevice(device string) (string, error) {

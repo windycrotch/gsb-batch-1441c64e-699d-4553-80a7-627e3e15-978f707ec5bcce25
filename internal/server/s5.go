@@ -475,6 +475,15 @@ func (s *Server) putAnchor(w http.ResponseWriter, r *http.Request, c caller) {
 		return
 	}
 	defer s.lock(c.account)()
+	a, err := s.st.loadAccount(c.account)
+	if err != nil {
+		fail(w, 404, "not_found", "no account")
+		return
+	}
+	if _, member := a.Devices[c.device]; !member {
+		fail(w, 403, "device_revoked", "this device was revoked")
+		return
+	}
 	var list []string
 	_ = readJSON(s.anchorsPath(c.account, c.device), &list)
 	list = append(list, in.Blob)
