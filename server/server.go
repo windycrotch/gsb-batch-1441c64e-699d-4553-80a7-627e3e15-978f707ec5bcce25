@@ -63,6 +63,10 @@ func NewServer(c *Config) (*Server, error) {
 			TemplateExtraVars: s.config.LDIFTemplateExtraVars,
 
 			TemplateDebug: os.Getenv("KIDM_TEMPLATE_DEBUG") != "",
+
+			// Share reload gates between the main handler and the bind
+			// middleware so a reload swaps both snapshots atomically.
+			Gates: ldif.NewReloadGates(),
 		}
 
 		s.LDAPHandler, err = ldif.NewLDIFHandler(s.logger, s.config.LDIFMain, ldifHandlerOptions)
@@ -153,7 +157,9 @@ func (s *Server) Serve(ctx context.Context) error {
 			case <-triggerCh:
 				reloadErr := ldapHandler.Reload(serveCtx)
 				if reloadErr != nil {
-					logger.Debugln("reload error: %w", reloadErr)
+					// Reload failures keep the previous complete snapshot and
+					// must not terminate the process.
+					logger.WithError(reloadErr).Errorln("reload failed, previous data remains active")
 				} else {
 					logger.Debugln("reload complete")
 				}

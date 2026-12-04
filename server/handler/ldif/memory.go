@@ -15,4 +15,7 @@ type ldifMemoryValue struct {
 	t *suffix.Tree
 
 	index Index
+
+	// indexCount is the number of registered indexes, for logging only.
+	indexCount int
 }

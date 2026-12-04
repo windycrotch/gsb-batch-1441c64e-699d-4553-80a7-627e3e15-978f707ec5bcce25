@@ -30,3 +30,12 @@ type Handler interface {
 type Middleware interface {
 	WithHandler(next Handler) Handler
 }
+
+// ReloadPreparer is an optional interface for handlers which support a two
+// phase reload. Prepare must build a new complete snapshot without publishing
+// it; the returned commit publishes that snapshot. This lets a middleware
+// chain apply a reload atomically: nothing is published unless all handlers
+// prepared successfully.
+type ReloadPreparer interface {
+	PrepareReload(context.Context) (commit func(), err error)
+}
