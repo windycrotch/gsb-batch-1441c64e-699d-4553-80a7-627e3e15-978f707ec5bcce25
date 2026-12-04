@@ -78,6 +78,10 @@ func healthcheck(ctx context.Context, rts utils.RouterMap) {
 	}
 }
 
+// healthProbe performs one local probe of r. It is a var so tests can
+// substitute a controlled probe; production always uses [probeLocal].
+var healthProbe = probeLocal
+
 // probeLocal performs a single local probe on r. It returns whether the probe succeeded (is healthy) and any associated error.
 func probeLocal(ctx context.Context, r *utils.RouterInstance) (bool, error) {
 	r.HealthCheck.Checked = time.Now()
@@ -101,77 +105,136 @@ func probeLocal(ctx context.Context, r *utils.RouterInstance) (bool, error) {
 	return false, errors.New("no SSH credentials configured and BMP is inactive")
 }
 
-// probeRouterOnce runs one health sweep for r. If [healthRedis] is
-// configured the probe is gated by [tryAcquireHealthLease]: the lease
-// holder probes and publishes via [writeHealthState], everyone else
-// reads via [readHealthState]. Without [healthRedis] r is probed
-// locally. The resulting Healthy bit is applied to r's
-// [utils.HealthCheck] record and the gRPC health checker.
+// probeRouterOnce runs one health sweep for r. With [healthRedis]
+// configured the probe is coordinated: the replica holding the lease
+// probes, renews the lease for the whole probe, and publishes via
+// [writeHealthState] only after confirming the lease is still its own;
+// every other replica adopts the published state via [readHealthState].
+// Redis failures fall back to a local probe whose result is applied
+// locally but never written to shared state. Without [healthRedis] r
+// is probed locally, exactly as an uncoordinated single replica.
+// The resulting Healthy bit is applied to r's [utils.HealthCheck]
+// record and the gRPC health checker.
 func probeRouterOnce(ctx context.Context, log *slog.Logger, r *utils.RouterInstance) {
 	prev := r.HealthCheck.Healthy
 
-	leased, err := tryAcquireHealthLease(ctx, r.Config.Name)
-	if err != nil {
-		log.Warn("healthcheck lease acquire failed; probing locally",
-			slog.String("router", r.Config.Name),
-			slog.Any("err", err))
-	}
-
-	if healthRedis == nil || leased {
+	if healthRedis == nil {
 		probeStart := time.Now()
-		healthy, probeErr := probeLocal(ctx, r)
-		probeDur := time.Since(probeStart)
-		if healthy {
-			log.Debug("healthcheck probe ok",
-				slog.String("router", r.Config.Name),
-				slog.Duration("duration", probeDur))
-		} else {
-			log.Debug("healthcheck probe failed",
-				slog.String("router", r.Config.Name),
-				slog.Duration("duration", probeDur),
-				slog.Any("err", probeErr))
-		}
-		if werr := writeHealthState(ctx, r.Config.Name, healthState{
-			Healthy: healthy,
-			Checked: time.Now(),
-			Source:  nodeID,
-		}); werr != nil {
-			log.Warn("healthcheck state publish failed",
-				slog.String("router", r.Config.Name),
-				slog.Any("err", werr))
-		}
+		healthy, probeErr := healthProbe(ctx, r)
+		logProbeOutcome(log, r, healthy, probeErr, time.Since(probeStart))
 		applyHealthTransition(log, r, prev, healthy, probeErr, "local")
 		return
 	}
 
-	state, ok, err := readHealthState(ctx, r.Config.Name)
+	lease, err := acquireHealthLease(ctx, r.Config.Name)
 	if err != nil {
-		log.Warn("healthcheck state read failed; probing locally",
+		log.Warn("healthcheck lease acquire failed; probing locally",
 			slog.String("router", r.Config.Name),
 			slog.Any("err", err))
-		probeStart := time.Now()
-		healthy, probeErr := probeLocal(ctx, r)
-		probeDur := time.Since(probeStart)
-		log.Debug("healthcheck fallback probe complete",
-			slog.String("router", r.Config.Name),
-			slog.Duration("duration", probeDur),
-			slog.Bool("healthy", healthy))
-		applyHealthTransition(log, r, prev, healthy, probeErr, "fallback")
+		probeLocalFallback(ctx, log, r, prev)
 		return
 	}
-	if !ok {
-		log.Debug("healthcheck state not yet published; skipping",
+
+	if lease == nil {
+		state, ok, err := readHealthState(ctx, r.Config.Name)
+		if err != nil {
+			log.Warn("healthcheck state read failed; probing locally",
+				slog.String("router", r.Config.Name),
+				slog.Any("err", err))
+			probeLocalFallback(ctx, log, r, prev)
+			return
+		}
+		if !ok {
+			log.Debug("healthcheck state not yet published; skipping",
+				slog.String("router", r.Config.Name))
+			return
+		}
+		log.Debug("healthcheck adopted peer state",
+			slog.String("router", r.Config.Name),
+			slog.String("peer", state.Source),
+			slog.Bool("healthy", state.Healthy),
+			slog.Time("checked", state.Checked))
+		r.HealthCheck.Healthy = state.Healthy
+		r.HealthCheck.Checked = state.Checked
+		applyHealthTransition(log, r, prev, state.Healthy, nil, "peer:"+state.Source)
+		return
+	}
+
+	// Lease held: probe while the renewal loop keeps the lease alive,
+	// then publish only if the lease is verifiably still ours. The
+	// deferred release hands the slot to the next replica immediately,
+	// including on cancellation.
+	defer lease.release()
+
+	probeStart := time.Now()
+	healthy, probeErr := healthProbe(ctx, r)
+	probeDur := time.Since(probeStart)
+	logProbeOutcome(log, r, healthy, probeErr, probeDur)
+
+	if ctx.Err() != nil {
+		log.Debug("healthcheck probe cancelled; discarding result",
 			slog.String("router", r.Config.Name))
 		return
 	}
-	log.Debug("healthcheck adopted peer state",
+
+	owned, verr := lease.verify(ctx)
+	switch {
+	case verr != nil:
+		// Redis trouble: apply the probe outcome locally only; the
+		// next sweep re-enters the coordination path.
+		log.Warn("healthcheck lease verify failed; applying result locally only",
+			slog.String("router", r.Config.Name),
+			slog.Any("err", verr))
+		applyHealthTransition(log, r, prev, healthy, probeErr, "fallback")
+		return
+	case !owned:
+		log.Warn("healthcheck lease lost during probe; discarding result",
+			slog.String("router", r.Config.Name),
+			slog.Duration("duration", probeDur))
+		return
+	}
+
+	if werr := writeHealthState(ctx, r.Config.Name, healthState{
+		Healthy: healthy,
+		Checked: time.Now(),
+		Source:  nodeID,
+	}); werr != nil {
+		log.Warn("healthcheck state publish failed",
+			slog.String("router", r.Config.Name),
+			slog.Any("err", werr))
+	}
+	applyHealthTransition(log, r, prev, healthy, probeErr, "local")
+}
+
+// probeLocalFallback probes r directly after a coordination failure.
+// The outcome is applied to the local health records only; nothing is
+// written to shared state, so a Redis failure is never recorded as a
+// router being healthy or unhealthy for other replicas.
+func probeLocalFallback(ctx context.Context, log *slog.Logger, r *utils.RouterInstance, prev bool) {
+	probeStart := time.Now()
+	healthy, probeErr := healthProbe(ctx, r)
+	if ctx.Err() != nil {
+		return
+	}
+	log.Debug("healthcheck fallback probe complete",
 		slog.String("router", r.Config.Name),
-		slog.String("peer", state.Source),
-		slog.Bool("healthy", state.Healthy),
-		slog.Time("checked", state.Checked))
-	r.HealthCheck.Healthy = state.Healthy
-	r.HealthCheck.Checked = state.Checked
-	applyHealthTransition(log, r, prev, state.Healthy, nil, "peer:"+state.Source)
+		slog.Duration("duration", time.Since(probeStart)),
+		slog.Bool("healthy", healthy))
+	applyHealthTransition(log, r, prev, healthy, probeErr, "fallback")
+}
+
+// logProbeOutcome emits the per-probe debug line.
+func logProbeOutcome(log *slog.Logger, r *utils.RouterInstance, healthy bool, probeErr error, dur time.Duration) {
+	if healthy {
+		log.Debug("healthcheck probe ok",
+			slog.String("router", r.Config.Name),
+			slog.Duration("duration", dur))
+		return
+	}
+	log.Debug("healthcheck probe failed",
+		slog.String("router", r.Config.Name),
+		slog.Duration("duration", dur),
+		slog.Any("err", probeErr))
 }
 
 // applyHealthTransition flips the gRPC health status for r when its

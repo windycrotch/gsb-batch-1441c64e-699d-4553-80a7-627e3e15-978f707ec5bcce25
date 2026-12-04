@@ -3,19 +3,16 @@ package grpc
 import (
 	"context"
 	"log/slog"
-	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/AS203038/looking-glass/pkg/utils"
-	"github.com/redis/go-redis/v9"
 )
 
 // TestMuxAndHealthcheck verifies Mux mounting and healthcheck loop behavior.
 func TestMuxAndHealthcheck(t *testing.T) {
+	SetRedis(nil)
 	mux := http.NewServeMux()
 	rts := utils.RouterMap{
 		{
@@ -41,379 +38,136 @@ func TestMuxAndHealthcheck(t *testing.T) {
 	<-done
 }
 
+// TestMuxHealthcheckCoordinated drives the real Mux healthcheck loop
+// against a fake Redis and verifies the loop publishes probe outcomes
+// through the coordination path and releases the lease on shutdown.
+func TestMuxHealthcheckCoordinated(t *testing.T) {
+	f := newFakeRedis(t)
+	f.hlen = 1 // BMP active: probeLocal reports healthy
+	useRedis(t, f)
+
+	healthcheckInterval = 2 * time.Millisecond
+	defer func() { healthcheckInterval = time.Minute }()
+
+	rts := utils.RouterMap{
+		{
+			Config:      &utils.RouterConfig{Name: "router-mux"},
+			HealthCheck: &utils.HealthCheck{Healthy: false},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := Mux(ctx, http.NewServeMux(), rts)
+
+	waitFor(t, 2*time.Second, "coordinated state publish", func() bool {
+		_, ok := f.get(healthStateKey("router-mux"))
+		return ok
+	})
+	waitFor(t, 2*time.Second, "local health bit", func() bool {
+		return rts[0].HealthCheck.Healthy
+	})
+
+	cancel()
+	<-done
+
+	if _, ok := f.get(healthLeaseKey("router-mux")); ok {
+		t.Fatal("lease left behind after healthcheck loop shutdown")
+	}
+}
+
 // TestProbeRouterOnce verifies the probeRouterOnce reachability state machine.
 func TestProbeRouterOnce(t *testing.T) {
 	log := slog.Default()
+	ctx := context.Background()
 
-	r := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router1"},
-		HealthCheck: &utils.HealthCheck{Healthy: false},
-	}
-
-	probeRouterOnce(context.Background(), log, r)
+	// No Redis: single-replica behavior, probed locally.
+	SetRedis(nil)
+	r := newRouter("router-noredis", false)
+	probeRouterOnce(ctx, log, r)
 	if r.HealthCheck.Healthy {
 		t.Errorf("expected router to be unhealthy on SSH failure when Redis is nil")
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start mock RESP server: %v", err)
-	}
-	defer ln.Close()
+	// Lease holder with BMP active: probes locally and publishes.
+	f := newFakeRedis(t)
+	f.hlen = 1
+	useRedis(t, f)
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "setnx") {
-						c.Write([]byte(":1\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":1\r\n"))
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client := redis.NewClient(&redis.Options{
-		Addr:     ln.Addr().String(),
-		Protocol: 2,
-	})
-	defer client.Close()
-
-	SetRedis(client)
-	defer SetRedis(nil)
-
-	r2 := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router2"},
-		HealthCheck: &utils.HealthCheck{Healthy: false},
-	}
-
-	probeRouterOnce(context.Background(), log, r2)
+	r2 := newRouter("router-bmp", false)
+	probeRouterOnce(ctx, log, r2)
 	if !r2.HealthCheck.Healthy {
 		t.Errorf("expected router to be healthy due to active BMP override")
 	}
-
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start mock RESP server 2: %v", err)
+	if _, ok := f.get(healthStateKey("router-bmp")); !ok {
+		t.Errorf("expected lease holder to publish its probe outcome")
 	}
-	defer ln2.Close()
-
-	mockStateJSON := `{"healthy":true,"checked":"2026-06-05T08:00:00Z","source":"peer-node"}`
-
-	go func() {
-		for {
-			conn, err := ln2.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "lg:health:lease:") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":0\r\n"))
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("$" + strconv.Itoa(len(mockStateJSON)) + "\r\n" + mockStateJSON + "\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client2 := redis.NewClient(&redis.Options{
-		Addr:     ln2.Addr().String(),
-		Protocol: 2,
-	})
-	defer client2.Close()
-
-	SetRedis(client2)
-
-	r3 := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router3"},
-		HealthCheck: &utils.HealthCheck{Healthy: false},
+	if _, ok := f.get(healthLeaseKey("router-bmp")); ok {
+		t.Errorf("expected lease to be released after the probe")
 	}
 
-	probeRouterOnce(context.Background(), log, r3)
+	// Lease held by a peer with published state: adopt the peer state.
+	f2 := newFakeRedis(t)
+	f2.hlen = 0
+	useRedis(t, f2)
+	f2.set(healthLeaseKey("router-peer"), "peer-node", 30*time.Second)
+	f2.set(healthStateKey("router-peer"),
+		`{"healthy":true,"checked":"2026-06-05T08:00:00Z","source":"peer-node"}`, 30*time.Second)
+
+	r3 := newRouter("router-peer", false)
+	probeRouterOnce(ctx, log, r3)
 	if !r3.HealthCheck.Healthy {
 		t.Errorf("expected router to adopt peer health check state and be healthy")
 	}
 
-	ln3, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start mock RESP server 3: %v", err)
-	}
-	defer ln3.Close()
+	// Lease held by a peer, state read fails: local fallback probe.
+	f3 := newFakeRedis(t)
+	f3.hlen = 0
+	useRedis(t, f3)
+	f3.set(healthLeaseKey("router-readfail"), "peer-node", 30*time.Second)
+	f3.setFailReads(true)
 
-	go func() {
-		for {
-			conn, err := ln3.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "lg:health:lease:") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":0\r\n"))
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("-ERR mock redis error\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client3 := redis.NewClient(&redis.Options{
-		Addr:     ln3.Addr().String(),
-		Protocol: 2,
-	})
-	defer client3.Close()
-
-	SetRedis(client3)
-
-	r4 := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router4"},
-		HealthCheck: &utils.HealthCheck{Healthy: true},
-	}
-
-	probeRouterOnce(context.Background(), log, r4)
+	r4 := newRouter("router-readfail", true)
+	probeRouterOnce(ctx, log, r4)
 	if r4.HealthCheck.Healthy {
 		t.Errorf("expected router to fall back to local probe (unhealthy) on state read failure")
 	}
-
-	ln4, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start mock RESP server 4: %v", err)
-	}
-	defer ln4.Close()
-
-	go func() {
-		for {
-			conn, err := ln4.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "lg:health:lease:") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":0\r\n"))
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client4 := redis.NewClient(&redis.Options{
-		Addr:     ln4.Addr().String(),
-		Protocol: 2,
-	})
-	defer client4.Close()
-
-	SetRedis(client4)
-
-	r5 := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router5"},
-		HealthCheck: &utils.HealthCheck{Healthy: false},
+	if f3.countCmd("SET", healthStateKey("router-readfail")) != 0 {
+		t.Errorf("expected fallback probe to not write shared state")
 	}
 
-	probeRouterOnce(context.Background(), log, r5)
+	// Lease held by a peer, nothing published yet: skip.
+	f4 := newFakeRedis(t)
+	f4.hlen = 0
+	useRedis(t, f4)
+	f4.set(healthLeaseKey("router-pending"), "peer-node", 30*time.Second)
+
+	r5 := newRouter("router-pending", false)
+	probeRouterOnce(ctx, log, r5)
 	if r5.HealthCheck.Healthy {
 		t.Errorf("expected router to skip state transition and remain unhealthy when peer state is not yet published")
 	}
-
-	r5.HealthCheck.Healthy = false
-	SetRedis(nil)
 }
 
 // TestProbeRouterOnceNoCredentials verifies healthcheck when SSH credentials are not configured.
 func TestProbeRouterOnceNoCredentials(t *testing.T) {
 	log := slog.Default()
 
-	// Setup a mock RESP server that returns count > 0 for hlen
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start mock RESP server: %v", err)
-	}
-	defer ln.Close()
+	// No SSH credentials, BMP is active (hlen > 0). Router should be healthy.
+	f := newFakeRedis(t)
+	f.hlen = 1
+	useRedis(t, f)
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":1\r\n")) // HLEN > 0 (BMP Active)
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client := redis.NewClient(&redis.Options{
-		Addr:     ln.Addr().String(),
-		Protocol: 2,
-	})
-	defer client.Close()
-
-	SetRedis(client)
-	defer SetRedis(nil)
-
-	// Case 1: No SSH credentials, BMP is active (hlen > 0). Router should be healthy.
-	rActive := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router_active"}, // has no username/password/sshkey
-		HealthCheck: &utils.HealthCheck{Healthy: false},
-	}
+	rActive := newRouter("router_active", false)
 	probeRouterOnce(context.Background(), log, rActive)
 	if !rActive.HealthCheck.Healthy {
 		t.Errorf("expected router to be healthy when SSH credentials are not configured but BMP is active")
 	}
 
-	// Case 2: No SSH credentials, BMP is inactive.
-	// Let's stop the previous mock server and start one where hlen returns 0
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to start second mock RESP server: %v", err)
-	}
-	defer ln2.Close()
+	// No SSH credentials, BMP is inactive (hlen = 0). Router should be unhealthy.
+	f2 := newFakeRedis(t)
+	f2.hlen = 0
+	useRedis(t, f2)
 
-	go func() {
-		for {
-			conn, err := ln2.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 1024)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					req := string(buf[:n])
-					lowerReq := strings.ToLower(req)
-
-					if strings.Contains(lowerReq, "setinfo") {
-						c.Write([]byte("+OK\r\n+OK\r\n"))
-					} else if strings.Contains(lowerReq, "hlen") {
-						c.Write([]byte(":0\r\n")) // HLEN = 0 (BMP Inactive)
-					} else if strings.Contains(lowerReq, "get") {
-						c.Write([]byte("$-1\r\n"))
-					} else if strings.Contains(lowerReq, "hello") {
-						c.Write([]byte("%1\r\n$5\r\nproto\r\n:2\r\n"))
-					} else {
-						c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	client2 := redis.NewClient(&redis.Options{
-		Addr:     ln2.Addr().String(),
-		Protocol: 2,
-	})
-	defer client2.Close()
-
-	SetRedis(client2)
-
-	rInactive := &utils.RouterInstance{
-		Config:      &utils.RouterConfig{Name: "router_inactive"},
-		HealthCheck: &utils.HealthCheck{Healthy: true},
-	}
+	rInactive := newRouter("router_inactive", true)
 	probeRouterOnce(context.Background(), log, rInactive)
 	if rInactive.HealthCheck.Healthy {
 		t.Errorf("expected router to be unhealthy when SSH credentials are not configured and BMP is inactive")
