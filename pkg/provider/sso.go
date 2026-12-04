@@ -217,15 +217,25 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 	)
 
 	// persist authrequest
+	// The same service provider may deliver the same SAML request more than
+	// once in a short time. The lookup and the creation are tracked together so
+	// that repeated deliveries reuse the already persisted pending request
+	// instead of creating another one. A storage failure sends a failure
+	// response and never redirects to the login page.
 	checkerInstance.WithLogicStep(
 		func() error {
-			authRequest, err = p.storage.CreateAuthRequest(
-				r.Context(),
-				authNRequest,
-				response.AcsUrl,
-				response.ProtocolBinding,
-				authRequestForm.RelayState,
-				sp.ID,
+			authRequest, err = p.authRequestRegistry().getOrCreate(
+				authRequestDedupeKey(sp.ID, authNRequest.Id),
+				func() (models.AuthRequestInt, error) {
+					return p.storage.CreateAuthRequest(
+						r.Context(),
+						authNRequest,
+						response.AcsUrl,
+						response.ProtocolBinding,
+						authRequestForm.RelayState,
+						sp.ID,
+					)
+				},
 			)
 			return err
 		},

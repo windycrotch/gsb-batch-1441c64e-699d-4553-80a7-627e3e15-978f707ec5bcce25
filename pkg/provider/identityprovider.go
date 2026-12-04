@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/zitadel/saml/pkg/provider/serviceprovider"
@@ -82,6 +83,15 @@ type IdentityProvider struct {
 	metadataEndpoint *Endpoint
 	endpoints        *Endpoints
 
+	// authRequests deduplicates the pending login requests persisted by the
+	// SSO endpoint, keyed by service provider and SAML request ID.
+	authRequests     *authRequestDeduplicator
+	authRequestsOnce sync.Once
+	// callbacks converges concurrent login callbacks for the same request so
+	// that only one of them can issue an assertion.
+	callbacks     *callbackCompletionGate
+	callbacksOnce sync.Once
+
 	TimeFormat string
 	Expiration time.Duration
 }
@@ -107,6 +117,8 @@ func NewIdentityProvider(metadata Endpoint, conf *IdentityProviderConfig, storag
 		postTemplate:     conf.PostTemplate,
 		logoutTemplate:   conf.LogoutTemplate,
 		endpoints:        endpointConfigToEndpoints(conf.Endpoints),
+		authRequests:     newAuthRequestDeduplicator(),
+		callbacks:        newCallbackCompletionGate(),
 		TimeFormat:       DefaultTimeFormat,
 		Expiration:       DefaultExpiration,
 	}
@@ -202,6 +214,24 @@ func (p *IdentityProvider) GetRoutes() []*Route {
 
 func (p *IdentityProvider) GetServiceProvider(ctx context.Context, entityID string) (*serviceprovider.ServiceProvider, error) {
 	return p.storage.GetEntityByID(ctx, entityID)
+}
+
+func (p *IdentityProvider) authRequestRegistry() *authRequestDeduplicator {
+	p.authRequestsOnce.Do(func() {
+		if p.authRequests == nil {
+			p.authRequests = newAuthRequestDeduplicator()
+		}
+	})
+	return p.authRequests
+}
+
+func (p *IdentityProvider) callbackGate() *callbackCompletionGate {
+	p.callbacksOnce.Do(func() {
+		if p.callbacks == nil {
+			p.callbacks = newCallbackCompletionGate()
+		}
+	})
+	return p.callbacks
 }
 
 func verifyRequestDestinationOfAuthRequest(metadata *md.IDPSSODescriptorType, request *samlp.AuthnRequestType) error {
