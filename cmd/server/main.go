@@ -367,6 +367,12 @@ func (s *proxyStack) rebindWithStarter(desiredHost string, start proxyServerStar
 
 	rollbackStop, rollbackAddr, rollbackErr := start(previousHost)
 	if rollbackErr != nil {
+		// Both the new bind and the rollback failed: there is no live listener
+		// anymore. Clear the retained stop/address so IsServing() reports the
+		// real outage instead of a socket that no longer exists.
+		s.host = ""
+		s.listenAddr = ""
+		s.stop = nil
 		return fmt.Errorf(
 			"bind proxy listener on %s: %w; restore previous listener on %s: %v",
 			desiredHost,
@@ -392,6 +398,56 @@ func isClosedConnErr(err error) bool {
 	}
 	return strings.Contains(err.Error(), "use of closed network connection") ||
 		strings.Contains(err.Error(), "mux: server closed")
+}
+
+// http3HostApplier is the subset of *http3Runtime the listener-scope hook
+// depends on; keeping it an interface lets tests inject deterministic failures.
+type http3HostApplier interface {
+	ApplyHost(cfg models.GatewayHttp3Config, host string, rotate bool) error
+}
+
+// buildGatewayListenerScopeHook returns the runtime transition executed while
+// the handler holds the serialized listener-change lock.
+//
+// Ordering is transactional: bind the TCP listener for the candidate scope
+// first, then move HTTP/3 onto the same host. Any failure rolls the TCP
+// listener back to its previous scope and publishes the actual serving state,
+// so health never reports a listener that is not really there.
+func buildGatewayListenerScopeHook(
+	proxyHandler *proxy.Handler,
+	proxyStack *proxyStack,
+	http3Runtime http3HostApplier,
+	grpcServer *internalGRPCServer,
+) func(models.GatewayListenerConfig) error {
+	return func(listener models.GatewayListenerConfig) error {
+		if err := proxyStack.RequestRebindForScope(listener.Scope); err != nil {
+			// A failed rebind may already have restored the prior listener. Reflect
+			// the actual serving state instead of reporting the data plane down
+			// merely because the requested scope could not be applied.
+			grpcServer.SetServingStatus(healthGatewayDataplane, proxyStack.IsServing())
+			log.Printf("Proxy listener scope rebind failed: %v", err)
+			return err
+		}
+		desiredHost := proxyStack.desiredHostForScope(listener.Scope)
+		if err := http3Runtime.ApplyHost(proxyHandler.GetGatewayHttp3Config(), desiredHost, false); err != nil {
+			// The TCP listener already moved to the new scope while HTTP/3 could
+			// not follow. Undo the TCP transition so the data plane converges on
+			// the previous scope; the handler then discards the pending scope and
+			// restores the persisted configuration.
+			rollbackErr := proxyStack.RequestRebind()
+			// Publish the real serving state: if rollback also failed the data
+			// plane may be down, and that must not be hidden behind a healthy flag.
+			grpcServer.SetServingStatus(healthGatewayDataplane, proxyStack.IsServing())
+			if rollbackErr != nil {
+				log.Printf("Proxy listener scope HTTP/3 apply failed: %v; restore previous listener failed: %v", err, rollbackErr)
+				return fmt.Errorf("apply HTTP/3 for listener scope %q: %w; restore previous listener: %v", listener.Scope, err, rollbackErr)
+			}
+			log.Printf("Proxy listener scope HTTP/3 apply failed; restored previous listener: %v", err)
+			return fmt.Errorf("apply HTTP/3 for listener scope %q: %w", listener.Scope, err)
+		}
+		grpcServer.SetServingStatus(healthGatewayDataplane, true)
+		return nil
+	}
 }
 
 func proxyProtocolConnPolicy(proxyHandler *proxy.Handler) proxyproto.ConnPolicyFunc {
@@ -988,23 +1044,7 @@ func run(options runOptions) error {
 			Str("listen_addr", logger.SanitizeLogString(proxyStack.ListenAddr())).
 			Send()
 	}
-	proxyHandler.SetGatewayListenerConfigChangeHook(func(listener models.GatewayListenerConfig) error {
-		if err := proxyStack.RequestRebindForScope(listener.Scope); err != nil {
-			// A failed rebind may already have restored the prior listener. Reflect
-			// the actual serving state instead of reporting the data plane down
-			// merely because the requested scope could not be applied.
-			grpcServer.SetServingStatus(healthGatewayDataplane, proxyStack.IsServing())
-			log.Printf("Proxy listener scope rebind failed: %v", err)
-			return err
-		}
-		desiredHost := proxyStack.desiredHostForScope(listener.Scope)
-		if err := http3Runtime.ApplyHost(proxyHandler.GetGatewayHttp3Config(), desiredHost, false); err != nil {
-			_ = proxyStack.RequestRebind()
-			return err
-		}
-		grpcServer.SetServingStatus(healthGatewayDataplane, true)
-		return nil
-	})
+	proxyHandler.SetGatewayListenerConfigChangeHook(buildGatewayListenerScopeHook(proxyHandler, proxyStack, http3Runtime, grpcServer))
 	proxyHandler.SetProxyProtocolForceChangeHook(func() error {
 		httpsConns.retireForServerNames(nil)
 		httpConns.retireForServerNames(nil)

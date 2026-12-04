@@ -2413,12 +2413,13 @@ func (h *Handler) SetGatewayListenerConfig(listener models.GatewayListenerConfig
 	if saveErr != nil {
 		if hook != nil {
 			if rollbackErr := hook(previous); rollbackErr != nil {
-				return fmt.Errorf(
-					"persist gateway listener scope %q: %w; restore runtime listener scope %q: %v",
-					listener.Scope,
-					saveErr,
-					previous.Scope,
-					rollbackErr,
+				// Join keeps both root causes machine-readable (errors.Is) while
+				// the message still surfaces the failed rollback. The in-memory
+				// snapshot already points at the last durable scope, so callers
+				// must not mistake this for a successful transition.
+				return stderrors.Join(
+					fmt.Errorf("persist gateway listener scope %q: %w", listener.Scope, saveErr),
+					fmt.Errorf("restore runtime listener scope %q: %w", previous.Scope, rollbackErr),
 				)
 			}
 		}
