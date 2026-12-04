@@ -10,4 +10,6 @@ progress-log.txt
 vendor/
 .vscode/
 examples/
-data/
+# Work output lives in the repository-root ./data directory. The database
+# layer is api/data and must stay tracked, so scope the ignore to the root.
+/data/

@@ -27,7 +27,7 @@
 
       <template v-slot:cell(progress)="data">
         <b-progress
-          v-if="!['error', 'cancelled'].includes(data.item.status)"
+          v-if="!isTerminal(data.item.status)"
           :value="data.item.progress"
           :animated="data.value !== 100"
           :variant="data.value === 100 ? 'success' : 'primary'"
@@ -49,11 +49,11 @@
         <b-button-group size="sm">
           <b-button
             variant="light"
-            v-if="!['error', 'cancelled', 'completed'].includes(data.item.status)"
+            v-if="isActive(data.item.status)"
             @click="onClickCancel(data.item.id)">❌</b-button>
           <b-button
             variant="light"
-            v-if="['error', 'cancelled'].includes(data.item.status)"
+            v-if="canRestart(data.item.status)"
             @click="onClickRestart(data.item.id)">&#10227;</b-button>
         </b-button-group>
       </template>
@@ -165,6 +165,22 @@ export default {
   },
 
   methods: {
+    // A job can be cancelled only while it is queued or executing. "restarting"
+    // is an active state: a restart was accepted and is waiting to run.
+    isActive(status) {
+      return ['queued', 'restarting', 'downloading', 'probing', 'encoding', 'uploading'].includes(status);
+    },
+
+    // Only finished jobs (completed, error, cancelled) can be restarted.
+    canRestart(status) {
+      return ['completed', 'error', 'cancelled'].includes(status);
+    },
+
+    // Terminal states should not show a live progress bar.
+    isTerminal(status) {
+      return ['completed', 'error', 'cancelled'].includes(status);
+    },
+
     linkGen(pageNum) {
       return pageNum === 1 ? '?' : `?page=${pageNum}`;
     },

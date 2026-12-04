@@ -11,7 +11,7 @@ const ffprobeCmd = "ffprobe"
 type FFProbe struct{}
 
 // Run runs an FFProbe command.
-func (f FFProbe) Run(input string) *FFProbeResponse {
+func (f FFProbe) Run(input string) (*FFProbeResponse, error) {
 	args := []string{
 		"-i", input,
 		"-show_streams",
@@ -26,13 +26,13 @@ func (f FFProbe) Run(input string) *FFProbeResponse {
 	if err != nil {
 		log.Error(err.Error())
 	}
-	// log.Info((string(stdout))
 
 	dat := &FFProbeResponse{}
 	if err := json.Unmarshal([]byte(stdout), &dat); err != nil {
-		panic(err)
+		log.Error(err)
+		return nil, err
 	}
-	return dat
+	return dat, nil
 }
 
 // FFProbeResponse defines the response from ffprobe.

@@ -200,6 +200,13 @@ Content-Type: application/json
 POST /api/jobs/:job_id/cancel
 ```
 
+Cancels a queued or executing job. The cancel is applied atomically and rotates
+the job's attempt token, so any queued copy of the job (and any running worker)
+becomes stale: the worker will not start another stage and converges on
+`cancelled`, removing its temporary directory. A job that already finished is a
+no-op. The response reports whether this request actually cancelled the job, so
+a caller can distinguish a successful cancel from a no-op.
+
 ##### Response
 ```
 Content-Type: application/json
@@ -207,6 +214,10 @@ Content-Type: application/json
 ```json
 {
   "status": 200,
+  "job_status": "cancelled",
+  "previous_status": "encoding",
+  "cancelled": true,
+  "message": ""
 }
 ```
 
@@ -217,6 +228,14 @@ Content-Type: application/json
 POST /api/jobs/:job_id/restart
 ```
 
+Restarts a finished job (`completed`, `error` or `cancelled`). Restarting a
+queued or executing job is rejected with `409 Conflict` so a job never has more
+than one live execution instance. The restart is applied atomically under a
+fresh attempt token; of any number of concurrent or duplicate requests only one
+starts. If the queue rejects the message the job is reverted to its previous
+status and the request returns `503 Service Unavailable` instead of leaving the
+job stuck in `restarting` with no worker.
+
 ##### Response
 ```
 Content-Type: application/json
@@ -224,6 +243,10 @@ Content-Type: application/json
 ```json
 {
   "status": 200,
+  "job_status": "restarting",
+  "previous_status": "error",
+  "started": true,
+  "message": ""
 }
 ```
 

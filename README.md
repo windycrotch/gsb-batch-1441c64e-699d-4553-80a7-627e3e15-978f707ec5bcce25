@@ -62,6 +62,11 @@ docker-compose up -d db
 
 When the database container runs for the first time, it will create a persistent volume as `/var/lib/postgresql/data`. It will also run the scripts in `scripts/` to create the database, schema, settings, presets, and an admin user.
 
+If you are upgrading an **existing** database (not a fresh volume), apply the job-attempt migration once so the cancel/restart state machine has its column:
+```
+docker-compose exec -T db psql -U postgres -d openencoder -f /docker-entrypoint-initdb.d/60_jobs_attempt_migration.sql
+```
+
 * Build & start API server:
 ```
 go build -v && ./openencoder server

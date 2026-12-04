@@ -1,16 +1,14 @@
 package server
 
 import (
-	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
 	"sync"
 
-	"github.com/alfg/openencoder/api/config"
-	"github.com/alfg/openencoder/api/data"
+	"github.com/alfg/openencoder/api/jobs"
 	"github.com/alfg/openencoder/api/types"
 	"github.com/gin-gonic/gin"
-	"github.com/gocraft/work"
 	"github.com/rs/xid"
 )
 
@@ -46,59 +44,33 @@ func createJobHandler(c *gin.Context) {
 		return
 	}
 
-	// Create Job and push the work to work queue.
-	job := types.Job{
+	// Create the job and push it to the work queue. The job is persisted before
+	// the queue message is sent; if enqueueing fails the job is marked failed
+	// instead of being left queued with no worker.
+	job, err := jobs.Create(jobStore(), jobQueue(), jobs.CreateRequest{
 		GUID:        xid.New().String(),
 		Preset:      json.Preset,
 		Source:      json.Source,
 		Destination: json.Destination,
-		Status:      types.JobQueued, // Status queued.
-	}
-
-	// Send to work queue.
-	_, err := enqueuer.Enqueue(config.Get().WorkerJobName, work.Q{
-		"guid":        job.GUID,
-		"preset":      job.Preset,
-		"source":      job.Source,
-		"destination": job.Destination,
 	})
 	if err != nil {
 		log.Info(err)
+		status := http.StatusInternalServerError
+		if errors.Is(err, jobs.ErrEnqueueFailed) {
+			status = http.StatusServiceUnavailable
+		}
+		c.JSON(status, gin.H{
+			"status":  status,
+			"message": err.Error(),
+		})
+		return
 	}
-
-	db := data.New()
-	created := db.Jobs.CreateJob(job)
-
-	// Create the encode relationship.
-	ed := types.Encode{
-		JobID: created.ID,
-		Progress: types.NullFloat64{
-			NullFloat64: sql.NullFloat64{
-				Float64: 0,
-				Valid:   true,
-			},
-		},
-		Probe: types.NullString{
-			NullString: sql.NullString{
-				String: "{}",
-				Valid:  true,
-			},
-		},
-		Options: types.NullString{
-			NullString: sql.NullString{
-				String: "{}",
-				Valid:  true,
-			},
-		},
-	}
-	edCreated := db.Jobs.CreateEncode(ed)
-	created.EncodeID = edCreated.EncodeID
 
 	// Create response.
 	resp := response{
 		Message: "Job created",
-		Status:  200,
-		Job:     created,
+		Status:  http.StatusCreated,
+		Job:     job,
 	}
 	c.JSON(http.StatusCreated, resp)
 }
@@ -114,13 +86,13 @@ func getJobsHandler(c *gin.Context) {
 	}
 
 	var wg sync.WaitGroup
-	var jobs *[]types.Job
+	var jobsList *[]types.Job
 	var jobsCount int
 
-	db := data.New()
+	db := jobData()
 	wg.Add(1)
 	go func() {
-		jobs = db.Jobs.GetJobs((pageInt-1)*countInt, countInt)
+		jobsList = db.Jobs.GetJobs((pageInt-1)*countInt, countInt)
 		wg.Done()
 	}()
 
@@ -133,7 +105,7 @@ func getJobsHandler(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"count": jobsCount,
-		"items": jobs,
+		"items": jobsList,
 	})
 }
 
@@ -141,8 +113,7 @@ func getJobsByIDHandler(c *gin.Context) {
 	id := c.Param("id")
 	jobInt, _ := strconv.Atoi(id)
 
-	db := data.New()
-	job, err := db.Jobs.GetJobByID(int64(jobInt))
+	job, err := jobStore().GetJobByID(int64(jobInt))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"status":  http.StatusNotFound,
@@ -174,8 +145,7 @@ func updateJobByIDHandler(c *gin.Context) {
 		return
 	}
 
-	db := data.New()
-	job, err := db.Jobs.GetJobByID(int64(id))
+	job, err := jobStore().GetJobByID(int64(id))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"status":  http.StatusNotFound,
@@ -184,20 +154,56 @@ func updateJobByIDHandler(c *gin.Context) {
 		return
 	}
 
-	if json.Status != "" {
-		job.Status = json.Status
+	if json.Status == "" {
+		c.JSON(http.StatusOK, job)
+		return
 	}
 
-	updatedJob := db.Jobs.UpdateJobByID(id, *job)
-	c.JSON(http.StatusOK, updatedJob)
+	// Explicit status updates are restricted to terminal states so they cannot
+	// bypass the cancel/restart lifecycle. The update is guarded by the job's
+	// current attempt, so an in-flight worker cannot overwrite it.
+	result, err := jobs.SetStatus(jobStore(), int64(id), json.Status)
+	if err != nil {
+		if errors.Is(err, jobs.ErrJobNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  http.StatusNotFound,
+				"message": "Job does not exist",
+			})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  http.StatusBadRequest,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	code := http.StatusOK
+	if !result.Applied {
+		code = http.StatusConflict
+	}
+	updated, _ := jobStore().GetJobByID(int64(id))
+	c.JSON(code, gin.H{
+		"status":          code,
+		"job_status":      result.Status,
+		"previous_status": result.PreviousStatus,
+		"applied":         result.Applied,
+		"message":         result.Reason,
+		"job":             updated,
+	})
 }
 
 func getJobStatusByIDHandler(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
 
-	// Update status.
-	db := data.New()
-	status, _ := db.Jobs.GetJobStatusByID(int64(id))
+	status, err := jobStore().GetJobStatusByID(int64(id))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"status":  http.StatusNotFound,
+			"message": "Job does not exist",
+		})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":     http.StatusOK,
@@ -215,12 +221,28 @@ func cancelJobByIDHandler(c *gin.Context) {
 		return
 	}
 
-	// Update status.
-	db := data.New()
-	db.Jobs.UpdateJobStatusByID(id, types.JobCancelled)
+	result, err := jobs.Cancel(jobStore(), int64(id))
+	if err != nil {
+		if errors.Is(err, jobs.ErrJobNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  http.StatusNotFound,
+				"message": "Job does not exist",
+			})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  http.StatusInternalServerError,
+			"message": "failed to cancel job",
+		})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"status": http.StatusOK,
+		"status":          http.StatusOK,
+		"job_status":      result.Status,
+		"cancelled":       result.Cancelled,
+		"previous_status": result.PreviousStatus,
+		"message":         result.Reason,
 	})
 }
 
@@ -234,24 +256,41 @@ func restartJobByIDHandler(c *gin.Context) {
 		return
 	}
 
-	// Update status.
-	db := data.New()
-	db.Jobs.UpdateJobStatusByID(id, types.JobRestarting)
-
-	job, _ := db.Jobs.GetJobByID(int64(id))
-
-	// Send back to work queue.
-	_, err := enqueuer.Enqueue(config.Get().WorkerJobName, work.Q{
-		"guid":        job.GUID,
-		"preset":      job.Preset,
-		"source":      job.Source,
-		"destination": job.Destination,
-	})
+	result, err := jobs.Restart(jobStore(), jobQueue(), int64(id))
 	if err != nil {
-		log.Info(err)
+		if errors.Is(err, jobs.ErrJobNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  http.StatusNotFound,
+				"message": "Job does not exist",
+			})
+			return
+		}
+		if errors.Is(err, jobs.ErrEnqueueFailed) {
+			// The job was reverted to its previous status, so it is not stuck.
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"status":          http.StatusServiceUnavailable,
+				"job_status":      result.Status,
+				"previous_status": result.PreviousStatus,
+				"message":         result.Reason,
+			})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  http.StatusInternalServerError,
+			"message": "failed to restart job",
+		})
+		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"status": http.StatusOK,
+	code := http.StatusOK
+	if !result.Started {
+		code = http.StatusConflict
+	}
+	c.JSON(code, gin.H{
+		"status":          code,
+		"job_status":      result.Status,
+		"started":         result.Started,
+		"previous_status": result.PreviousStatus,
+		"message":         result.Reason,
 	})
 }

@@ -5,6 +5,9 @@ import "time"
 // Worker constants.
 const (
 	ProgressInterval = time.Second * 5
+	// CancelPollInterval is how often a running encode checks for cancellation.
+	// It is shorter than ProgressInterval so a cancel stops encoding promptly.
+	CancelPollInterval = time.Second
 )
 
 // Worker variables.

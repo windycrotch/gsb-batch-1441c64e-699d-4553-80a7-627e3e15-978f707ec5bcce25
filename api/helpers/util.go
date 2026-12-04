@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 )
 
 func CreateLocalSourcePath(workDir string, src string, ID string) string {
@@ -13,7 +13,7 @@ func CreateLocalSourcePath(workDir string, src string, ID string) string {
 	os.MkdirAll(tmpDir, 0700)
 	os.MkdirAll(tmpDir+"src", 0700)
 	os.MkdirAll(tmpDir+"dst", 0700)
-	return tmpDir + path.Base(src)
+	return tmpDir + filepath.Base(src)
 }
 
 func GetTmpPath(workDir string, ID string) string {

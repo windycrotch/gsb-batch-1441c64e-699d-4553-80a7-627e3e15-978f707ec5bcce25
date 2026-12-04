@@ -53,9 +53,12 @@ func s3Upload(job types.Job) error {
 	encodeID := j.EncodeID
 
 	s3 := NewS3(config)
-	go trackTransferProgress(encodeID, s3)
+	// The done channel is local to this transfer so concurrent jobs do not
+	// interfere with each other's reporters.
+	done := make(chan struct{})
+	go trackTransferProgress(encodeID, s3, done)
 	err = s3.Upload(job)
-	close(progressCh)
+	close(done)
 
 	return err
 }

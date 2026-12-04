@@ -7,6 +7,7 @@ import (
 
 	"github.com/alfg/openencoder/api/config"
 	"github.com/alfg/openencoder/api/data"
+	"github.com/alfg/openencoder/api/jobs"
 	"github.com/alfg/openencoder/api/logging"
 	"github.com/alfg/openencoder/api/types"
 	"github.com/gocraft/work"
@@ -18,6 +19,7 @@ var log = logging.Log
 // Context defines the job context to be passed to the worker.
 type Context struct {
 	GUID        string
+	Attempt     string
 	Preset      string
 	Source      string
 	Destination string
@@ -33,6 +35,12 @@ func (c *Context) Log(job *work.Job, next work.NextMiddlewareFunc) error {
 func (c *Context) FindJob(job *work.Job, next work.NextMiddlewareFunc) error {
 	if _, ok := job.Args["guid"]; ok {
 		c.GUID = job.ArgString("guid")
+		if err := job.ArgError(); err != nil {
+			return err
+		}
+	}
+	if _, ok := job.Args["attempt"]; ok {
+		c.Attempt = job.ArgString("attempt")
 		if err := job.ArgError(); err != nil {
 			return err
 		}
@@ -58,43 +66,64 @@ func (c *Context) FindJob(job *work.Job, next work.NextMiddlewareFunc) error {
 	return next()
 }
 
-// SendJob worker handler for running job.
-func (c *Context) SendJob(job *work.Job) error {
-	guid := job.ArgString("guid")
-	preset := job.ArgString("preset")
-	source := job.ArgString("source")
-	destination := job.ArgString("destination")
-
-	j := types.Job{
-		GUID:        guid,
-		Preset:      preset,
-		Source:      source,
-		Destination: destination,
+// messageFromJob extracts the jobs.Message carried by a work job.
+func messageFromJob(job *work.Job) jobs.Message {
+	return jobs.Message{
+		GUID:        job.ArgString("guid"),
+		Attempt:     job.ArgString("attempt"),
+		Preset:      job.ArgString("preset"),
+		Source:      job.ArgString("source"),
+		Destination: job.ArgString("destination"),
 	}
+}
 
-	// Check if job is cancelled.
-	db := data.New()
-	jobStatus, _ := db.Jobs.GetJobStatusByGUID(guid)
-	if jobStatus == types.JobCancelled {
+// SendJob is the worker handler for a queue message.
+//
+// It never returns a non-nil error for a cancelled/stale job: doing so would
+// make the queue retry it, which is exactly the "queued forever" failure this
+// design removes. It only returns an error for infrastructure failures so the
+// queue's retry policy behaves as expected.
+func (c *Context) SendJob(job *work.Job) error {
+	return handleJobMessage(data.New(), messageFromJob(job))
+}
+
+// handleJobMessage runs a queue message through the lifecycle. It is a
+// package-level function so tests can drive it with a fake store/stage.
+//
+// Infrastructure errors are logged and swallowed: gocraft/work's MaxFails=1
+// retry would otherwise re-deliver a message whose job has already been
+// resolved, and the database is the source of truth for whether the job should
+// run again. Returning nil keeps the queue from re-running a finished job.
+func handleJobMessage(db *data.Data, msg jobs.Message) error {
+	result, err := jobs.HandleMessage(db.Jobs, newPipelineStage(db), dbAlerter{db: db}, msg)
+	if err != nil {
+		log.Errorf("worker: job %s could not be processed: %v", msg.GUID, err)
 		return nil
 	}
 
-	// Start job.
-	runEncodeJob(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
+	log.Infof("worker: job %s finished with status %q (ignored=%t)",
+		msg.GUID, result.FinalStatus, result.Ignored)
 	return nil
 }
 
-func startJob(id int, j types.Job) {
-	log.Infof("worker: started %s\n", j.Preset)
-
-	// runWorkflow(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
+// dbAlerter sends the optional Slack completion notification.
+type dbAlerter struct {
+	db *data.Data
 }
 
-// func (c *Context) Export(job *work.Job) error {
-// 	return nil
-// }
+// NotifyCompleted sends a completion alert if a Slack webhook is configured.
+func (a dbAlerter) NotifyCompleted(job types.Job) error {
+	log.Info("sending alert")
+
+	webhook, err := a.db.Settings.GetSetting(types.SlackWebhook)
+	if err != nil {
+		return err
+	}
+	if webhook.Value == "" {
+		return nil
+	}
+	return sendSlackAlert(webhook.Value, job)
+}
 
 // Config defines configuration for creating a NewWorker.
 type Config struct {
@@ -109,8 +138,7 @@ type Config struct {
 
 // NewWorker creates a new worker instance to listen and process jobs in the queue.
 func NewWorker(workerCfg Config) {
-
-	// Make a redis pool
+	// Make a redis pool.
 	redisPool := &redis.Pool{
 		MaxActive: workerCfg.MaxActive,
 		MaxIdle:   workerCfg.MaxIdle,
@@ -125,17 +153,17 @@ func NewWorker(workerCfg Config) {
 	pool := work.NewWorkerPool(Context{},
 		workerCfg.Concurrency, workerCfg.Namespace, redisPool)
 
-	// Add middleware that will be executed for each job
+	// Add middleware that will be executed for each job.
 	pool.Middleware((*Context).Log)
 	pool.Middleware((*Context).FindJob)
 
-	// Map the name of jobs to handler functions
-	pool.Job(config.Get().WorkerJobName, (*Context).SendJob)
+	// Map the name of jobs to handler functions. MaxFails=1 means an
+	// infrastructure error is not retried forever; the DB-backed state machine
+	// is the source of truth, so a retry would just re-claim a finished job.
+	pool.JobWithOptions(config.Get().WorkerJobName,
+		work.JobOptions{MaxFails: 1, SkipDead: true}, (*Context).SendJob)
 
-	// Customize options:
-	// pool.JobWithOptions("export", work.JobOptions{Priority: 10, MaxFails: 1}, (*Context).Export)
-
-	// Start processing jobs
+	// Start processing jobs.
 	pool.Start()
 
 	// Wait for a signal to quit:
@@ -143,6 +171,6 @@ func NewWorker(workerCfg Config) {
 	signal.Notify(signalChan, os.Interrupt, os.Kill)
 	<-signalChan
 
-	// Stop the pool
+	// Stop the pool.
 	pool.Stop()
 }

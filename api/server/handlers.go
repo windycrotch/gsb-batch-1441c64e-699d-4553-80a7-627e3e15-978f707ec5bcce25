@@ -31,19 +31,20 @@ func healthHandler(c *gin.Context) {
 	db, err := data.ConnectDB()
 	if err != nil {
 		dbHealth = NOK
+	} else {
+		if err := db.Ping(); err != nil {
+			dbHealth = NOK
+		}
+		db.Close()
 	}
-	err = db.Ping()
-	if err != nil {
-		dbHealth = NOK
-	}
-	defer db.Close()
 
 	// Check Redis health.
 	conn, err := redis.Dial("tcp", fmt.Sprintf("%s:%d", config.Get().RedisHost, config.Get().RedisPort))
 	if err != nil {
 		redisHealth = NOK
+	} else {
+		conn.Close()
 	}
-	defer conn.Close()
 
 	// Check workers heartbeat.
 	client := work.NewClient(config.Get().WorkerNamespace, redisPool)

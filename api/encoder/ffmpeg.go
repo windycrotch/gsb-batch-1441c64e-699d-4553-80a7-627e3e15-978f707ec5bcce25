@@ -10,24 +10,65 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
+	"sync/atomic"
 )
 
 const (
-	ffmpegCmd      = "ffmpeg"
-	updateInterval = time.Second * 5
+	ffmpegCmd = "ffmpeg"
 )
+
+// ErrCancelled is returned by Run when Cancel stopped the process.
+var ErrCancelled = errors.New("cancelled")
 
 // FFmpeg struct.
 type FFmpeg struct {
 	Progress    progress
 	cmd         *exec.Cmd
-	isCancelled bool
+	cmdMu       sync.Mutex
+	isCancelled int32
+	done        chan struct{}
+	doneOnce    sync.Once
+	progressMu  sync.RWMutex
+}
+
+// NewFFmpeg creates an encoder with its completion channel initialised, so a
+// progress reporter can wait on Done even if Run is never called.
+func NewFFmpeg() *FFmpeg {
+	return &FFmpeg{done: make(chan struct{})}
+}
+
+// Done returns a channel closed once the encoder's Run has finished (success,
+// error, or cancellation).
+func (f *FFmpeg) Done() <-chan struct{} {
+	return f.done
+}
+
+// ProgressDone is an alias for Done, used by progress reporters.
+func (f *FFmpeg) ProgressDone() <-chan struct{} {
+	return f.done
+}
+
+// ProgressSnapshot is a consistent copy of the progress values the worker
+// reports.
+type ProgressSnapshot struct {
+	Frame int
+	FPS   float64
+	Speed string
+}
+
+// Snapshot returns a race-free copy of the encoder's progress.
+func (f *FFmpeg) Snapshot() ProgressSnapshot {
+	f.progressMu.RLock()
+	defer f.progressMu.RUnlock()
+	return ProgressSnapshot{
+		Frame: f.Progress.Frame,
+		FPS:   f.Progress.FPS,
+		Speed: f.Progress.Speed,
+	}
 }
 
 type progress struct {
-	quit chan struct{}
-
 	Frame      int
 	FPS        float64
 	Bitrate    float64
@@ -109,7 +150,6 @@ type filterOptions struct {
 
 // Run runs the ffmpeg encoder with options.
 func (f *FFmpeg) Run(input, output, data string) error {
-
 	// Parse options and add to args slice.
 	args := parseOptions(input, output, data)
 
@@ -121,37 +161,70 @@ func (f *FFmpeg) Run(input, output, data string) error {
 	// Capture stderr (if any).
 	var stderr bytes.Buffer
 	f.cmd.Stderr = &stderr
+
+	// Guard against a Cancel that arrived before the process existed: record
+	// the started process under a lock so Cancel cannot miss it, and abort if
+	// cancellation was already requested.
+	f.cmdMu.Lock()
+	if f.Cancelled() {
+		f.cmdMu.Unlock()
+		f.finish()
+		return ErrCancelled
+	}
 	err := f.cmd.Start()
 	if err != nil {
-		return err
-	}
-
-	// Send progress updates.
-	go f.trackProgress()
-
-	// Update progress struct.
-	f.updateProgress(stdout)
-
-	err = f.cmd.Wait()
-	if err != nil {
-		if f.isCancelled {
-			return errors.New("cancelled")
-		}
+		f.cmdMu.Unlock()
+		// Done must always close so progress reporters unblock.
 		f.finish()
 		return err
 	}
+	f.cmdMu.Unlock()
+
+	// A cancel that landed between Start and the lock release is handled by
+	// Cancel's post-start kill check.
+	if f.Cancelled() {
+		f.Cancel()
+	}
+
+	// Send progress updates are parsed directly from stdout below.
+	f.updateProgress(stdout)
+
+	err = f.cmd.Wait()
 	f.finish()
+	if err != nil {
+		if f.Cancelled() {
+			return ErrCancelled
+		}
+		return err
+	}
+	if f.Cancelled() {
+		return ErrCancelled
+	}
 	return nil
 }
 
-// Cancel stops an FFmpeg job from running.
+// Cancel stops an FFmpeg job from running. It is safe to call more than once
+// and from any goroutine, including before Run has started the process.
 func (f *FFmpeg) Cancel() {
+	atomic.StoreInt32(&f.isCancelled, 1)
+
+	f.cmdMu.Lock()
+	defer f.cmdMu.Unlock()
+	if f.cmd == nil || f.cmd.Process == nil {
+		// Run may not have started the process yet; it checks Cancelled before
+		// starting, so this is safe.
+		return
+	}
 	log.Warn("killing ffmpeg process")
-	f.isCancelled = true
 	if err := f.cmd.Process.Kill(); err != nil {
 		log.Warn("failed to kill process: ", err)
 	}
 	log.Warn("killed ffmpeg process")
+}
+
+// Cancelled reports whether Cancel was called.
+func (f *FFmpeg) Cancelled() bool {
+	return atomic.LoadInt32(&f.isCancelled) == 1
 }
 
 // Version gets the ffmpeg version.
@@ -173,8 +246,14 @@ func (f *FFmpeg) updateProgress(stdout io.ReadCloser) {
 }
 
 func (f *FFmpeg) setProgressParts(parts []string) {
+	f.progressMu.Lock()
+	defer f.progressMu.Unlock()
+
 	for i := 0; i < len(parts); i++ {
-		progressSplit := strings.Split(parts[i], "=")
+		progressSplit := strings.SplitN(parts[i], "=", 2)
+		if len(progressSplit) != 2 {
+			continue
+		}
 		k := progressSplit[0]
 		v := progressSplit[1]
 
@@ -212,23 +291,12 @@ func (f *FFmpeg) setProgressParts(parts []string) {
 	}
 }
 
-func (f *FFmpeg) trackProgress() {
-	f.Progress.quit = make(chan struct{})
-	ticker := time.NewTicker(updateInterval)
-
-	for {
-		select {
-		case <-f.Progress.quit:
-			ticker.Stop()
-			return
-		case <-ticker.C:
-			// log.Info((f.Progress)
-		}
-	}
-}
-
 func (f *FFmpeg) finish() {
-	close(f.Progress.quit)
+	f.doneOnce.Do(func() {
+		if f.done != nil {
+			close(f.done)
+		}
+	})
 }
 
 // Utilities for parsing ffmpeg options.

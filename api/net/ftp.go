@@ -2,6 +2,7 @@ package net
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net/textproto"
 	"net/url"
@@ -58,11 +59,17 @@ func (f *FTP) Download(job types.Job) error {
 	resp, err := c.Retr(job.Source)
 	if err != nil {
 		log.Error(err)
+		c.Quit()
 		return err
 	}
 	defer resp.Close()
 
-	outputFile, _ := os.OpenFile(job.LocalSource, os.O_WRONLY|os.O_CREATE, 0644)
+	outputFile, err := os.OpenFile(job.LocalSource, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		log.Error(err)
+		c.Quit()
+		return err
+	}
 	defer outputFile.Close()
 
 	reader := bufio.NewReader(resp)
@@ -73,7 +80,16 @@ func (f *FTP) Download(job types.Job) error {
 		if err == io.EOF {
 			break
 		}
-		outputFile.Write(p[:n])
+		if err != nil {
+			log.Error(err)
+			c.Quit()
+			return err
+		}
+		if _, err := outputFile.Write(p[:n]); err != nil {
+			log.Error(err)
+			c.Quit()
+			return err
+		}
 	}
 
 	// Quit connection.
@@ -91,22 +107,33 @@ func (f *FTP) Upload(job types.Job) error {
 
 	// Get list of files in output dir.
 	filelist := []string{}
-	filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
+	err := filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		if isDirectory(path) {
 			return nil
 		}
 		filelist = append(filelist, path)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if len(filelist) == 0 {
+		return errors.New("no encoded output found for job " + job.GUID)
+	}
 
-	f.uploadDir(filelist, job)
-	return nil
+	return f.uploadDir(filelist, job)
 }
 
-func (f *FTP) uploadDir(filelist []string, job types.Job) {
+func (f *FTP) uploadDir(filelist []string, job types.Job) error {
 	for _, file := range filelist {
-		f.uploadFile(file, job)
+		if err := f.uploadFile(file, job); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // UploadFile uploads a file from an FTP connection.
@@ -126,10 +153,10 @@ func (f *FTP) uploadFile(path string, job types.Job) error {
 	}
 
 	file, err := os.Open(path)
-	defer file.Close()
 	if err != nil {
 		return err
 	}
+	defer file.Close()
 	reader := bufio.NewReader(file)
 
 	// Set destination path.

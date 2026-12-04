@@ -9,7 +9,8 @@ create table jobs
   created_date timestamp default CURRENT_TIMESTAMP,
   status       varchar(64),
   source       varchar(128),
-  destination  varchar(128)
+  destination  varchar(128),
+  attempt      varchar(64) not null default ''
 );
 
 alter table jobs

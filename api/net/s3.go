@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"sync/atomic"
+
 	"github.com/alfg/openencoder/api/data"
 	"github.com/alfg/openencoder/api/types"
 	"github.com/aws/aws-sdk-go/aws"
@@ -56,11 +58,17 @@ func NewS3(config S3Config) *S3 {
 func (s *S3) Download(job types.Job) error {
 	log.Info("downloading from S3: ", job.Source)
 
+	// The progress reporter runs for exactly this call and is stopped on every
+	// path (success or error) so it can never tick after the transfer ends.
+	progressStop := make(chan struct{})
+	defer close(progressStop)
+
 	// Open file for writing.
 	file, err := os.Create(job.LocalSource)
 	if err != nil {
 		return err
 	}
+	defer file.Close()
 
 	// Create session and client.
 	sess, err := session.NewSession(&aws.Config{
@@ -69,7 +77,7 @@ func (s *S3) Download(job types.Job) error {
 		Credentials: credentials.NewStaticCredentials(s.Config.AccessKey, s.Config.SecretKey, ""),
 	})
 	if err != nil {
-		panic(err)
+		return err
 	}
 	s3Client := s3.New(sess)
 	downloader := s3manager.NewDownloader(sess)
@@ -79,7 +87,7 @@ func (s *S3) Download(job types.Job) error {
 
 	size, err := getFileSize(s3Client, s.Config.InboundBucket, key)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	log.Println("starting download, size: ", byteCountDecimal(size))
 
@@ -91,42 +99,40 @@ func (s *S3) Download(job types.Job) error {
 	}
 
 	// Download file to local.
-	go s.trackProgress("download")
+	go s.trackProgress("download", progressStop)
 	if _, err = downloader.Download(s.Writer, &objInput); err != nil {
 		log.Printf("download failed! deleting file: %s", file.Name())
 		os.Remove(file.Name())
-		panic(err)
+		return err
 	}
-	file.Close()
-
-	s.finish()
-	return err
+	return nil
 }
 
-func (s *S3) trackProgress(t string) {
-	s.Progress.quit = make(chan struct{})
+func (s *S3) trackProgress(t string, stop <-chan struct{}) {
 	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.Progress.quit:
-			ticker.Stop()
+		case <-stop:
 			return
 		case <-ticker.C:
 			if t == "download" {
 				// Download progress.
-				s.Progress.Progress = float32(s.Writer.written*100) / float32(s.Writer.size)
+				size := atomic.LoadInt64(&s.Writer.size)
+				if size > 0 {
+					s.Progress.Progress = float32(atomic.LoadInt64(&s.Writer.written)*100) / float32(size)
+				}
 			} else if t == "upload" {
 				// Upload progress.
-				s.Progress.Progress = float32(s.Reader.read*100/2) / float32(s.Reader.size) // Upload.
+				size := atomic.LoadInt64(&s.Reader.size)
+				if size > 0 {
+					s.Progress.Progress = float32(atomic.LoadInt64(&s.Reader.read)*100/2) / float32(size)
+				}
 			}
 
 		}
 	}
-}
-
-func (s *S3) finish() {
-	close(s.Progress.quit)
 }
 
 // Upload uploads a file to S3.
@@ -136,22 +142,33 @@ func (s *S3) Upload(job types.Job) error {
 
 	// Get list of files in output dir.
 	filelist := []string{}
-	filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
+	err := filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		if isDirectory(path) {
 			return nil
 		}
 		filelist = append(filelist, path)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if len(filelist) == 0 {
+		return fmt.Errorf("no encoded output found for job %s", job.GUID)
+	}
 
-	s.uploadDir(filelist, job)
-	return nil
+	return s.uploadDir(filelist, job)
 }
 
-func (s *S3) uploadDir(filelist []string, job types.Job) {
+func (s *S3) uploadDir(filelist []string, job types.Job) error {
 	for _, file := range filelist {
-		s.uploadFile(file, job)
+		if err := s.uploadFile(file, job); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s *S3) uploadFile(path string, job types.Job) error {
@@ -162,6 +179,8 @@ func (s *S3) uploadFile(path string, job types.Job) error {
 	if err != nil {
 		return err
 	}
+
+	defer file.Close()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
@@ -178,7 +197,9 @@ func (s *S3) uploadFile(path string, job types.Job) error {
 		size: fileInfo.Size(),
 	}
 
-	go s.trackProgress("upload")
+	progressStop := make(chan struct{})
+	defer close(progressStop)
+	go s.trackProgress("upload", progressStop)
 
 	sess, err := session.NewSession(&aws.Config{
 		Endpoint:    aws.String(s.Config.Endpoint),
@@ -198,7 +219,6 @@ func (s *S3) uploadFile(path string, job types.Job) error {
 	if err != nil {
 		return err
 	}
-	file.Close()
 	return nil
 }
 
@@ -248,7 +268,7 @@ func isDirectory(path string) bool {
 	fd, err := os.Stat(path)
 	if err != nil {
 		log.Error(err)
-		os.Exit(2)
+		return false
 	}
 	switch mode := fd.Mode(); {
 	case mode.IsDir():
@@ -273,20 +293,18 @@ func getEndpoint(provider, region string) string {
 	return EndpointAmazonAWSRegion(region)
 }
 
-func trackTransferProgress(encodeID int64, s3 *S3) {
+func trackTransferProgress(encodeID int64, s3 *S3, done <-chan struct{}) {
 	db := data.New()
-	progressCh = make(chan struct{})
 	ticker := time.NewTicker(ProgressInterval)
+	defer ticker.Stop()
 
 	for {
 		select {
-		case <-progressCh:
-			ticker.Stop()
+		case <-done:
 			return
 		case <-ticker.C:
 			log.Info("transfer progress: ", s3.Progress.Progress)
 			err := db.Jobs.UpdateTransferProgressByID(encodeID, float64(s3.Progress.Progress))
-			fmt.Println(float64(s3.Progress.Progress))
 			if err != nil {
 				log.Error(err)
 			}

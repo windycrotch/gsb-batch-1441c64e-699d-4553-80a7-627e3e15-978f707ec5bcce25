@@ -74,10 +74,12 @@ func s3Download(job types.Job) error {
 	}
 	s3 := NewS3(config)
 
-	// Download with progress updates.
-	go trackTransferProgress(encodeID, s3)
+	// Download with progress updates. The done channel is local to this transfer
+	// so concurrent jobs do not interfere with each other's reporters.
+	done := make(chan struct{})
+	go trackTransferProgress(encodeID, s3, done)
 	err = s3.Download(job)
-	close(progressCh)
+	close(done)
 
 	return err
 }
