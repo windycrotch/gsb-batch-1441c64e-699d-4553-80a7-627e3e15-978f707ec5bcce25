@@ -251,6 +251,11 @@ func main() {
 		logger.Error("failed to build backends", "error", err)
 		os.Exit(1)
 	}
+	// The build works on an owner table of its own so that a later rebuild
+	// cannot change the division these backends decide with before it is
+	// published. Adopt that table before the units, which bind to it, are
+	// loaded.
+	bldCfg.owners.Replace(res.owners)
 
 	// Health checks declared by the DADLs (spec §4.6): each runs once now,
 	// in the background, and is polled where backends.yaml asks for it.
@@ -281,6 +286,9 @@ func main() {
 			a.Close()
 		}
 	}()
+	// From now on a rebuild that routes a backend under a unit's name is
+	// refused inside buildBackends, before its MCP sessions open.
+	bldCfg.units = units
 
 	// Watch backends.yaml for changes and hot-reload. The reloader keeps
 	// the echo backend and the units, which backends.yaml does not describe.
@@ -293,6 +301,8 @@ func main() {
 		units:        units,
 		userBackends: userBackends,
 		health:       healthMonitor,
+		owners:       bldCfg.owners,
+		logger:       logger,
 		applied: func(ctx context.Context, res *backendsResult) {
 			warnUnusedUserValues(ctx, users, userBackends, logger)
 			tc.SetMCPServerCount(res.mcpAdapter.BackendCount())
@@ -766,6 +776,12 @@ type buildBackendsConfig struct {
 	// users is the store for credentials of users and the address of the
 	// credentials page; nil when TOOLMESH_USER_CREDENTIALS_KEY is not set.
 	users *userCredentialSetup
+	// units are the units loaded at startup, by name. A rebuild that routes
+	// a backend under one of their names is refused before anything
+	// connects, so the refusal names the naming mistake even when the
+	// entry's MCP server is also unreachable. nil at startup, before the
+	// units exist.
+	units map[string]backend.ToolBackend
 }
 
 // backendsResult holds the output of buildBackends — the named backend map,
@@ -779,6 +795,14 @@ type backendsResult struct {
 	// refused names the REST backends not loaded because of the
 	// credential and host binding.
 	refused []string
+	// owners is the credential-name division this build was built with.
+	// The reloader installs it on the build config in the same atomic
+	// step that publishes the backends, so a discarded build never
+	// changes the division the running backends decide with.
+	owners *dadl.CredentialOwners
+	// disconnected names the configured MCP backends the connect phase
+	// did not reach; the reloader abandons a build that has any.
+	disconnected []string
 }
 
 // buildBackends creates all MCP, REST and SSH backends from backends.yaml,
@@ -802,31 +826,56 @@ func buildBackends(ctx context.Context, bc *buildBackendsConfig) (*backendsResul
 	if err != nil {
 		return nil, fmt.Errorf("create MCP adapter: %w", err)
 	}
+	// Refuse a name clash with a running unit before any session opens.
+	// The check only needs the names the file routes (it cannot know the
+	// adapters yet), which is exactly what a unit would lose its name to.
+	if clashes := configuredUnitClashes(backendsCfg, bc.units); len(clashes) > 0 {
+		return nil, fmt.Errorf("backends.yaml loads a backend under the name of a running unit (%s): rename the entry, or restart ToolMesh to let the entry replace the unit", strings.Join(clashes, ", "))
+	}
 	mcpAdapter := backend.NewMCPAdapterFromEntries(backendsCfg.Backends, bc.credStore, mcpLogger)
 
 	if err := mcpAdapter.Connect(ctx); err != nil {
 		bc.logger.Error("failed to connect MCP backends", "error", err)
 	}
+	// An MCP backend that could not be connected makes the rebuild fail as
+	// a whole once buildBackends is done: the reloader checks the names
+	// below after its own validations (such as a unit-name clash, whose
+	// refusal names the actual configuration mistake even when the entry
+	// could not connect either), discards the adapter and keeps the
+	// previous configuration in force. Connect starts watchers that keep
+	// trying in the background meanwhile.
+	disconnected := mcpAdapter.DisconnectedBackends()
 
-	// Divide the credential names among the entries as configured now, so
-	// an entry added by this reload takes its names away from an entry with
-	// a shorter namespace, also in backends loaded before.
-	//
-	// This runs before the new adapters exist and before Swap, so until the
-	// swap the running adapters decide with the new division. That is safe
-	// both ways: an added entry only takes names away (fail closed), and a
-	// removed entry gives names back only to the entry the new
-	// configuration gives them to anyway, while the removed entry's own
-	// adapter, still running, owns nothing any more. If the rebuild fails,
-	// the running adapters keep the division of the file as written now.
-	bc.owners.Set(credentialOwnerNames(backendsCfg, bc.cfg.UnitsDir))
+	// Divide the credential names on an owner table of this build's own.
+	// The table the running backends are bound to must keep the division
+	// they started with until the rebuilt configuration is published in one
+	// atomic step: writing the new division here would let calls that start
+	// before the swap decide credential ownership by the new configuration
+	// while the old adapters still serve them. The reloader installs the
+	// table on the build config at the swap, so the very first call on the
+	// new backends already decides with it, and a build that is discarded
+	// leaves the table in force untouched.
+	owners := dadl.NewCredentialOwners(credentialOwnerNames(backendsCfg, bc.cfg.UnitsDir)...)
 
 	// Build named REST backends from DADL files
 	named := make(map[string]backend.ToolBackend)
-	healthTargets, refused := loadRESTBackendsInto(named, backendsCfg, bc.cfg.DADLDir, bc.blobStore, bc.credStore, bc.owners, bc.tc, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet, bc.users)
+	healthTargets, refused := loadRESTBackendsInto(named, backendsCfg, bc.cfg.DADLDir, bc.blobStore, bc.credStore, owners, bc.tc, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet, bc.users)
 
 	// Build named SSH backends from command files
-	healthTargets = append(healthTargets, loadSSHBackendsInto(named, backendsCfg, filepath.Dir(bc.cfg.BackendsConfigPath), bc.credStore, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet)...)
+	sshTargets, sshRefused := loadSSHBackendsInto(named, backendsCfg, filepath.Dir(bc.cfg.BackendsConfigPath), bc.credStore, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet)
+	healthTargets = append(healthTargets, sshTargets...)
+	refused = append(refused, sshRefused...)
+
+	// Every REST or SSH entry the loaders refused (a broken credential or
+	// host binding, a user_credentials setup that cannot be honored, a
+	// missing command file) fails the rebuild as a whole: a configuration
+	// that silently dropped an entry would publish a different backends set
+	// than the one backends.yaml describes. The sessions opened above are
+	// closed, and the reloader keeps the previous configuration in force.
+	if len(refused) > 0 {
+		mcpAdapter.Close()
+		return nil, fmt.Errorf("backends refused to load: %s", strings.Join(refused, ", "))
+	}
 
 	return &backendsResult{
 		named:         named,
@@ -834,6 +883,8 @@ func buildBackends(ctx context.Context, bc *buildBackendsConfig) (*backendsResul
 		mcpAdapter:    mcpAdapter,
 		healthTargets: healthTargets,
 		refused:       refused,
+		owners:        owners,
+		disconnected:  disconnected,
 	}, nil
 }
 
@@ -931,6 +982,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		}
 		if entry.DADL == "" {
 			logger.Error("REST backend missing dadl path", "name", entry.Name)
+			refused = append(refused, restRefusedName(entry))
 			continue
 		}
 		// The entry name sets the credential namespace, so it must come from
@@ -951,6 +1003,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		spec, err := dadl.Parse(dadlPath)
 		if err != nil {
 			logger.Error("failed to parse DADL file", "name", entry.Name, "path", dadlPath, "error", err)
+			refused = append(refused, restRefusedName(entry))
 			continue
 		}
 
@@ -977,6 +1030,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		// with its url.
 		if err := dadl.SetSigV4Region(spec, entry.Options[dadl.OptionSigV4Region]); err != nil {
 			logger.Error("failed to create REST adapter", "name", entry.Name, "error", err)
+			refused = append(refused, restRefusedName(entry))
 			continue
 		}
 
@@ -1069,6 +1123,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		}
 		if err != nil {
 			logger.Error("failed to create REST adapter", "name", entry.Name, "error", err)
+			refused = append(refused, restRefusedName(entry))
 			continue
 		}
 		adapter.SetBlobStore(blobStore)
@@ -1149,6 +1204,16 @@ func backendEntryNames(cfg *backend.BackendConfig) []string {
 		names = append(names, e.Name)
 	}
 	return names
+}
+
+// restRefusedName names a REST entry that could not be loaded for the
+// error buildBackends returns: the entry name, or its DADL file when the
+// entry itself has no name.
+func restRefusedName(entry backend.BackendEntry) string {
+	if entry.Name != "" {
+		return entry.Name
+	}
+	return "(unnamed: " + entry.DADL + ")"
 }
 
 // credentialOwnerNames returns every configured entry name that takes part

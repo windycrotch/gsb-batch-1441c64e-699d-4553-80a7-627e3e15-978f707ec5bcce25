@@ -35,22 +35,24 @@ import (
 // SSH backend is to connect to its hosts and log in, and it runs unless the
 // entry turns it off.
 //
-// An entry that cannot be loaded is logged and left out; the other backends
-// keep running.
-func loadSSHBackendsInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, baseDir string, creds credentials.CredentialStore, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool) []health.Target {
-	var targets []health.Target
+// refused names the entries that could not be loaded, which buildBackends
+// treats as the failure of the whole rebuild: an operator-facing
+// configuration must never silently drop an entry.
+func loadSSHBackendsInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, baseDir string, creds credentials.CredentialStore, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool) (targets []health.Target, refused []string) {
 	for _, entry := range cfg.Backends {
 		if entry.Transport != backend.TransportSSH {
 			continue
 		}
 		if _, taken := named[entry.Name]; taken {
 			logger.Error("SSH backend refused: another backend has the same name", "name", entry.Name)
+			refused = append(refused, sshRefusedName(entry))
 			continue
 		}
 		bl := backendLogger(entry.Name, logger, stdoutHandler, debugFile, debugSet)
 		adapter, err := newSSHBackend(entry, baseDir, creds, bl)
 		if err != nil {
 			logger.Error("SSH backend refused; the other backends keep running", "name", entry.Name, "error", err)
+			refused = append(refused, sshRefusedName(entry))
 			continue
 		}
 		named[entry.Name] = adapter
@@ -75,7 +77,17 @@ func loadSSHBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Back
 			"health_poll_interval", pollInterval.String(),
 		)
 	}
-	return targets
+	return targets, refused
+}
+
+// sshRefusedName names an SSH entry that could not be loaded for the error
+// buildBackends returns, in the style of the REST loader: the entry name, or
+// the command file when the entry itself has no name.
+func sshRefusedName(entry backend.BackendEntry) string {
+	if entry.Name != "" {
+		return entry.Name
+	}
+	return "(unnamed: " + entry.Commands + ")"
 }
 
 // newSSHBackend builds the backend of one transport: ssh entry. Relative

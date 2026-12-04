@@ -368,6 +368,25 @@ func (a *MCPAdapter) BackendCount() int {
 	return len(a.backends)
 }
 
+// DisconnectedBackends returns the names of the configured backends that
+// have no session after Connect. A hot-reload rebuild must not publish a
+// configuration whose MCP backends could not be reached: the caller treats
+// the names returned here as the failure of the rebuild as a whole, closes
+// the adapter and keeps serving the previous configuration. The watchers
+// Connect starts keep trying in the background afterwards, so this reads the
+// state reached within the build's connect phase only.
+func (a *MCPAdapter) DisconnectedBackends() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var missing []string
+	for _, name := range a.sortedBackendNames() {
+		if a.currentSession(a.backends[name]) == nil {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 // ReadBackendConfig reads the backends.yaml at configPath and decodes it
 // with UnmarshalBackendConfig. A file that does not exist is an empty
 // configuration, and a warning in the log.

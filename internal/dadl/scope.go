@@ -84,6 +84,23 @@ func NewCredentialOwners(entryNames ...string) *CredentialOwners {
 // Set replaces the entries the credential names are divided among. Empty
 // names are skipped.
 func (o *CredentialOwners) Set(entryNames []string) {
+	o.table.Store(o.buildTable(entryNames))
+}
+
+// Replace swaps the whole division for the one other was built with, in one
+// atomic step. A hot reload uses it so that the credential ownership the
+// running backends decide with changes together with the backends
+// themselves: every CredentialScope built on o sees the old division until
+// the swap and the new division afterwards, never a half-rebuilt table.
+func (o *CredentialOwners) Replace(other *CredentialOwners) {
+	if other == nil {
+		return
+	}
+	o.table.Store(other.table.Load())
+}
+
+// buildTable builds the namespace-prefix table of entryNames.
+func (o *CredentialOwners) buildTable(entryNames []string) *map[string][]string {
 	t := map[string][]string{}
 	for _, n := range entryNames {
 		n = strings.TrimSpace(n)
@@ -98,7 +115,7 @@ func (o *CredentialOwners) Set(entryNames []string) {
 	for p := range t {
 		sort.Strings(t[p])
 	}
-	o.table.Store(&t)
+	return &t
 }
 
 // owners returns the entries whose namespace is the longest prefix of the

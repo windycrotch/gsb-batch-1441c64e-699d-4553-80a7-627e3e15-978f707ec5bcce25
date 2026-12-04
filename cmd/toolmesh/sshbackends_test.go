@@ -92,7 +92,7 @@ func TestLoadSSHBackends(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	named := map[string]backend.ToolBackend{}
-	targets := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), logger, nil, nil, nil)
+	targets, _ := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), logger, nil, nil, nil)
 
 	names := make([]string, 0, len(named))
 	for name := range named {
@@ -144,7 +144,7 @@ func TestLoadSSHBackends_RelativePaths(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	named := map[string]backend.ToolBackend{}
-	loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewJSONHandler(&logs, nil)), nil, nil, nil)
+	_, _ = loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewJSONHandler(&logs, nil)), nil, nil, nil)
 	if named["web"] == nil {
 		t.Fatal("web was not loaded")
 	}
@@ -189,9 +189,12 @@ func TestLoadSSHBackends_Refused(t *testing.T) {
 			path := writeSSHConfig(t, tt.entry, sshEntry("other"))
 			var logs bytes.Buffer
 			named := map[string]backend.ToolBackend{}
-			targets := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
+			targets, refused := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
 			if len(named) != 1 || named["other"] == nil || len(targets) != 1 {
 				t.Errorf("loaded %d backends and %d targets, want the other entry only", len(named), len(targets))
+			}
+			if len(refused) != 1 {
+				t.Errorf("refused = %v, want exactly one entry", refused)
 			}
 			if !strings.Contains(logs.String(), "SSH backend refused") || !strings.Contains(logs.String(), tt.want) {
 				t.Errorf("log misses %q:\n%s", tt.want, logs.String())
@@ -205,9 +208,12 @@ func TestLoadSSHBackends_NameTaken(t *testing.T) {
 	var logs bytes.Buffer
 	taken := &backend.EchoBackend{}
 	named := map[string]backend.ToolBackend{"web": taken}
-	loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
+	_, refused := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
 	if named["web"] != backend.ToolBackend(taken) {
 		t.Error("an SSH entry replaced a backend of the same name")
+	}
+	if len(refused) != 1 || refused[0] != "web" {
+		t.Errorf("refused = %v, want [web]", refused)
 	}
 	if !strings.Contains(logs.String(), "another backend has the same name") {
 		t.Errorf("log = %s", logs.String())
@@ -218,7 +224,7 @@ func TestLoadSSHBackends_ExposeToolsIgnored(t *testing.T) {
 	path := writeSSHConfig(t, sshEntry("web", "    expose_tools: [uptime]"))
 	var logs bytes.Buffer
 	named := map[string]backend.ToolBackend{}
-	loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
+	_, _ = loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.NewTextHandler(&logs, nil)), nil, nil, nil)
 	if named["web"] == nil || !strings.Contains(logs.String(), "expose_tools is not honored for transport ssh") {
 		t.Errorf("loaded %v, log:\n%s", named, logs.String())
 	}
@@ -227,7 +233,7 @@ func TestLoadSSHBackends_ExposeToolsIgnored(t *testing.T) {
 func TestLoadSSHBackends_NoConfig(t *testing.T) {
 	named := map[string]backend.ToolBackend{}
 	path := filepath.Join(t.TempDir(), "absent.yaml")
-	if targets := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.DiscardHandler), nil, nil, nil); len(targets) != 0 || len(named) != 0 {
-		t.Errorf("loaded %v and %v without a config", named, targets)
+	if targets, refused := loadSSHBackendsInto(named, readBackendsFile(t, path), filepath.Dir(path), credentials.NewEmbeddedStore(), slog.New(slog.DiscardHandler), nil, nil, nil); len(targets) != 0 || len(named) != 0 || len(refused) != 0 {
+		t.Errorf("loaded %v, %v and %v without a config", named, targets, refused)
 	}
 }

@@ -144,7 +144,6 @@ func startReloadServer(t *testing.T, dir string) *reloadServer {
 		}
 		return res, err
 	}
-
 	res, err := build(ctx)
 	if err != nil {
 		t.Fatalf("startup: %v", err)
@@ -164,6 +163,7 @@ func startReloadServer(t *testing.T, dir string) *reloadServer {
 			a.Close()
 		}
 	})
+	bc.units = units
 	if units[reloadUnitName] == nil {
 		t.Fatalf("startup did not load unit %q", reloadUnitName)
 	}
@@ -174,6 +174,8 @@ func startReloadServer(t *testing.T, dir string) *reloadServer {
 		units:        units,
 		userBackends: s.userBackends,
 		health:       s.health,
+		owners:       bc.owners,
+		logger:       logger,
 		adapter:      res.mcpAdapter,
 	}
 	t.Cleanup(s.reloader.close)

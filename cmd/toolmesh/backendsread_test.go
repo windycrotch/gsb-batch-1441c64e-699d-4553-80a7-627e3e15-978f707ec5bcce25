@@ -149,6 +149,10 @@ func TestBuildBackends_EditDuringMCPConnect(t *testing.T) {
 				t.Fatalf("build during the edit: %v", err)
 			}
 			t.Cleanup(res.mcpAdapter.Close)
+			// The build keeps the division on a table of its own; the
+			// reloader adopts it at the switch. Adopt it here the same way,
+			// so the scopes below decide with the build's division.
+			owners.Replace(res.owners)
 			if !edited.Load() {
 				t.Fatal("the build connected no MCP backend, so nothing was edited during it")
 			}
